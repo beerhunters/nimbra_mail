@@ -26,6 +26,8 @@ pub struct Labels {
 thread_local! {
     /// The status item, while it shows (retained).
     static ITEM: Cell<usize> = const { Cell::new(0) };
+    /// Latest unread count shown next to the menu bar icon.
+    static UNREAD: Cell<u32> = const { Cell::new(0) };
 }
 
 /// An NSString of `text` (autoreleased).
@@ -123,6 +125,7 @@ pub fn install(labels: Labels) -> bool {
             }
             let _: () = msg_send![button, setToolTip: ns_string("Nimbra")];
         }
+        apply_unread(item, UNREAD.with(Cell::get));
         let menu: *mut Object = msg_send![class!(NSMenu), new];
         let empty = ns_string("");
         for (label, action) in [
@@ -161,6 +164,39 @@ pub fn remove() {
         let bar: *mut Object = msg_send![class!(NSStatusBar), systemStatusBar];
         let _: () = msg_send![bar, removeStatusItem: item];
         let _: () = msg_send![item, release];
+    }
+}
+
+/// Updates the unread count shown beside the menu bar icon (hidden when zero).
+pub fn set_unread(count: u32) {
+    UNREAD.with(|u| u.set(count));
+    let item = ITEM.with(Cell::get) as *mut Object;
+    if !item.is_null() {
+        unsafe { apply_unread(item, count) };
+    }
+}
+
+unsafe fn apply_unread(item: *mut Object, count: u32) {
+    unsafe {
+        let button: *mut Object = msg_send![item, button];
+        if button.is_null() {
+            return;
+        }
+        // NSImageLeft = 2: icon on the left, unread count cleanly to its right.
+        let _: () = msg_send![button, setImagePosition: 2usize];
+        if count == 0 {
+            let _: () = msg_send![button, setTitle: ns_string("")];
+            let _: () = msg_send![button, setToolTip: ns_string("Nimbra")];
+        } else {
+            let title = if count > 999 {
+                " 999+".to_string()
+            } else {
+                format!(" {count}")
+            };
+            let tip = format!("Nimbra — {count} непрочитанных");
+            let _: () = msg_send![button, setTitle: ns_string(&title)];
+            let _: () = msg_send![button, setToolTip: ns_string(&tip)];
+        }
     }
 }
 

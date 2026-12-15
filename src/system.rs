@@ -1,12 +1,14 @@
 //! Small system integrations: the unread count on the app's icon, the display options,
 //! opening at login, and (on Linux) opening a link.
 
-/// Shows `count` on the Dock icon, or nothing for zero.
+/// Shows `count` on the Dock icon and the menu bar status item, or nothing for zero.
 #[cfg(target_os = "macos")]
 #[allow(unexpected_cfgs)] // emitted by the objc crate's macros
 pub fn set_badge(count: u32) {
     use objc::runtime::Object;
     use objc::{class, msg_send, sel, sel_impl};
+
+    crate::tray::set_unread(count);
 
     let label = if count == 0 {
         String::new()
@@ -45,6 +47,40 @@ pub fn set_badge(count: u32) {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn set_badge(_count: u32) {}
+
+/// Disables macOS App Nap so background mail and calendar polling timers are never throttled
+/// while the window is hidden or minimized, while still allowing the Mac to sleep when idle.
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+pub fn prevent_app_nap() {
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+    use std::sync::Once;
+
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        // NSActivityUserInitiatedAllowingIdleSystemSleep = 0x00FFFFFF & ~NSActivityIdleSystemSleepDisabled (1 << 20).
+        const OPTIONS: u64 = 0x00FF_FFFF & !(1 << 20);
+        unsafe {
+            let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
+            if info.is_null() {
+                return;
+            }
+            let reason = c"Background mail and calendar polling";
+            let ns_reason: *mut Object =
+                msg_send![class!(NSString), stringWithUTF8String: reason.as_ptr()];
+            let token: *mut Object =
+                msg_send![info, beginActivityWithOptions: OPTIONS reason: ns_reason];
+            if !token.is_null() {
+                // Keep the activity assertion alive for the lifetime of the app.
+                let _: *mut Object = msg_send![token, retain];
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn prevent_app_nap() {}
 
 /// Whether the Mac is set to reduce motion (System Settings › Accessibility), as last
 /// told: it is read once and again on every change, not on each frame.

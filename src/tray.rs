@@ -141,6 +141,14 @@ pub fn available() -> bool {
     SHOWN.with(Cell::get) || platform::available()
 }
 
+/// Shows the unread count beside the tray icon where supported (macOS menu bar).
+pub fn set_unread(count: u32) {
+    #[cfg(target_os = "macos")]
+    platform::set_unread(count);
+    #[cfg(not(target_os = "macos"))]
+    let _ = count;
+}
+
 fn show_icon() {
     if SHOWN.with(Cell::get) {
         return;

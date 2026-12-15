@@ -778,6 +778,7 @@ fn main() {
         crate::theme::set_custom(settings.custom_colors.clone());
         // The tray icon first: opened at login (`--background`) with Nimbra kept in the
         // tray, it starts there, checking for mail, with no window (`tray::start_away`).
+        system::prevent_app_nap();
         tray::install();
         let away = tray::launched_at_login() && tray::keeps(cx);
         if !(away && tray::start_away(cx)) {
