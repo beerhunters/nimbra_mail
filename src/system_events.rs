@@ -438,7 +438,12 @@ impl Nimbra {
             while let Some(event) = events.next().await {
                 let shows = match &event {
                     Event::OpenUrls(_) | Event::QuitPutOff => true,
-                    Event::Tray(clicked) => *clicked == crate::tray::Clicked::Open,
+                    Event::Tray(clicked) => matches!(
+                        clicked,
+                        crate::tray::Clicked::Open
+                            | crate::tray::Clicked::Compose
+                            | crate::tray::Clicked::Calendar
+                    ),
                     Event::Mailto { window, .. } => this
                         .read_with(cx, |this, cx| this.message_window_of(*window, cx).is_none())
                         .unwrap_or(true),
@@ -463,6 +468,14 @@ impl Nimbra {
     fn on_system_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Tray(crate::tray::Clicked::Open) => {}
+            Event::Tray(crate::tray::Clicked::Compose) => {
+                self.open_compose(ComposeKind::New, cx);
+            }
+            Event::Tray(crate::tray::Clicked::Calendar) => {
+                if !self.calendar_open {
+                    self.open_calendar(cx);
+                }
+            }
             Event::Tray(crate::tray::Clicked::Check) => self.refresh(cx),
             // As Ctrl+Q: what has to be finished first still is (`finish_before_quit`).
             Event::Tray(crate::tray::Clicked::Quit) => cx.quit(),

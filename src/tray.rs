@@ -44,6 +44,8 @@ mod platform {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Clicked {
     Open,
+    Compose,
+    Calendar,
     Check,
     Quit,
 }
@@ -147,6 +149,14 @@ pub fn set_unread(count: u32) {
     platform::set_unread(count);
     #[cfg(not(target_os = "macos"))]
     let _ = count;
+}
+
+/// Updates the upcoming-meeting quick-join item in the tray menu (macOS menu bar).
+pub fn set_next_meeting(info: Option<(String, String)>) {
+    #[cfg(target_os = "macos")]
+    platform::set_next_meeting(info);
+    #[cfg(not(target_os = "macos"))]
+    let _ = info;
 }
 
 fn show_icon() {

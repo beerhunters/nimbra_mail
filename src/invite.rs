@@ -19,7 +19,99 @@ pub struct Event {
     pub phone: Option<String>,
     /// Where to join it online (https only).
     pub link: Option<String>,
+    /// Organizer email address (`ORGANIZER:mailto:...`), when present.
+    pub organizer: Option<String>,
+    /// Event `SEQUENCE` number, preserved in iTIP replies.
+    pub sequence: Option<String>,
     pub cancelled: bool,
+}
+
+/// Participant RSVP status for an `.ics` invitation (RFC 5546 `METHOD:REPLY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rsvp {
+    Accepted,
+    Tentative,
+    Declined,
+}
+
+impl Rsvp {
+    pub fn partstat(self) -> &'static str {
+        match self {
+            Rsvp::Accepted => "ACCEPTED",
+            Rsvp::Tentative => "TENTATIVE",
+            Rsvp::Declined => "DECLINED",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Rsvp::Accepted => "Принять",
+            Rsvp::Tentative => "Под вопросом",
+            Rsvp::Declined => "Отклонить",
+        }
+    }
+
+    pub fn subject_prefix(self) -> &'static str {
+        match self {
+            Rsvp::Accepted => "Принято",
+            Rsvp::Tentative => "Под вопросом",
+            Rsvp::Declined => "Отклонено",
+        }
+    }
+}
+
+/// Builds a standard RFC 5546 iTIP `METHOD:REPLY` `.ics` body for responding to an organizer
+/// (understood by Exchange, Outlook, Google Calendar, Apple Calendar and Yandex).
+pub fn build_rsvp_ics(event: &Event, attendee_email: &str, rsvp: Rsvp) -> String {
+    let dtstamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+    let fmt_when = |w: When, is_end: bool| -> String {
+        match w {
+            When::Day(d) => {
+                let day = if is_end {
+                    d.succ_opt().unwrap_or(d)
+                } else {
+                    d
+                };
+                format!(";VALUE=DATE:{}", day.format("%Y%m%d"))
+            }
+            When::At(dt) => format!(":{}", dt.with_timezone(&Utc).format("%Y%m%dT%H%M%SZ")),
+        }
+    };
+    let mut lines = vec![
+        "BEGIN:VCALENDAR".to_string(),
+        "VERSION:2.0".to_string(),
+        "PRODID:-//Nimbra Mail//Calendar RSVP//EN".to_string(),
+        "METHOD:REPLY".to_string(),
+        "BEGIN:VEVENT".to_string(),
+        format!("UID:{}", event.uid),
+        format!("DTSTAMP:{dtstamp}"),
+        format!("DTSTART{}", fmt_when(event.start, false)),
+    ];
+    if let Some(end) = event.end {
+        lines.push(format!("DTEND{}", fmt_when(end, true)));
+    }
+    if let Some(title) = &event.title {
+        let escaped = title
+            .replace('\\', "\\\\")
+            .replace(';', "\\;")
+            .replace(',', "\\,")
+            .replace('\n', "\\n");
+        lines.push(format!("SUMMARY:{escaped}"));
+    }
+    if let Some(org) = &event.organizer {
+        lines.push(format!("ORGANIZER:mailto:{org}"));
+    }
+    if let Some(seq) = &event.sequence {
+        lines.push(format!("SEQUENCE:{seq}"));
+    }
+    lines.push(format!(
+        "ATTENDEE;PARTSTAT={}:mailto:{}",
+        rsvp.partstat(),
+        attendee_email.trim()
+    ));
+    lines.push("END:VEVENT".to_string());
+    lines.push("END:VCALENDAR".to_string());
+    lines.join("\r\n") + "\r\n"
 }
 
 /// An event's start or end, in this computer's time zone.
@@ -211,6 +303,17 @@ fn event(props: &[&Line], zones: &[Zone], cancel_all: bool) -> Option<Event> {
         .into_iter()
         .flatten()
         .find_map(phone);
+    let organizer = get("ORGANIZER")
+        .map(|p| {
+            let v = p.value.trim();
+            v.strip_prefix("mailto:")
+                .or_else(|| v.strip_prefix("MAILTO:"))
+                .unwrap_or(v)
+                .trim()
+                .to_string()
+        })
+        .filter(|v| v.contains('@'));
+    let sequence = said("SEQUENCE");
     Some(Event {
         uid: said("UID").unwrap_or_default(),
         title: said("SUMMARY"),
@@ -220,6 +323,8 @@ fn event(props: &[&Line], zones: &[Zone], cancel_all: bool) -> Option<Event> {
         // A link alone is not a place: it is the Join button's.
         location: location.filter(|l| !is_https(l)),
         link,
+        organizer,
+        sequence,
         cancelled: cancel_all
             || get("STATUS").is_some_and(|p| p.value.eq_ignore_ascii_case("CANCELLED")),
     })

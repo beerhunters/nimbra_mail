@@ -1082,6 +1082,26 @@ impl Nimbra {
                 super::drag_threads::ROWS,
                 row_id(m, self.account_of(m)) as u64,
             ))
+            // In Unified Inbox ("All inboxes"), show a thin vertical bar in the account's
+            // configured color so corporate (Exchange) vs personal (Yandex) mail stands out.
+            .when_some(
+                self.mailbox
+                    .is_every()
+                    .then(|| self.account_color_of(m))
+                    .flatten(),
+                |d, accent| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(dp(3.))
+                            .top(dp(text.pad + 4.))
+                            .w(dp(3.))
+                            .h(dp((text.beside() - 8.).max(14.)))
+                            .rounded_full()
+                            .bg(accent),
+                    )
+                },
+            )
             // The unread dot sits in the padding, so the avatar has the same space either side.
             .when(m.unread, |d| {
                 d.child(
@@ -1473,9 +1493,10 @@ impl Nimbra {
                                 )
                                 .id("filter-all")
                                 .cursor_pointer()
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.set_unread_only(false, cx)),
-                                ),
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.attachments_only = false;
+                                    this.set_unread_only(false, cx);
+                                })),
                             )
                             .child(
                                 segment(
@@ -1495,6 +1516,55 @@ impl Nimbra {
                                     )
                                 }),
                             )
+                            .child({
+                                let active = self.attachments_only;
+                                let hover = t.hover;
+                                let count = self
+                                    .mails
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|&(i, m)| !self.done[i] && m.has_attachments == Some(true))
+                                    .count();
+                                let off = count == 0 && !active;
+                                div()
+                                    .id("filter-attachments")
+                                    .h(dp(30.))
+                                    .px(dp(9.))
+                                    .rounded(dp(8.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(dp(5.))
+                                    .when(active, |d| {
+                                        d.bg(t.violet.opacity(0.14))
+                                            .border_1()
+                                            .border_color(t.violet.opacity(0.35))
+                                    })
+                                    .when(off, |d| d.opacity(crate::theme::DISABLED))
+                                    .when(!active && !off, |d| {
+                                        d.cursor_pointer().hover(move |s| s.bg(hover))
+                                    })
+                                    .when(active, |d| d.cursor_pointer())
+                                    .tooltip(tip(t.dark, "Только с вложениями", ""))
+                                    .when(!off, |d| {
+                                        d.on_click(cx.listener(|this, _, _, cx| {
+                                            this.attachments_only = !this.attachments_only;
+                                            cx.notify();
+                                        }))
+                                    })
+                                    .child(icon(
+                                        "clip",
+                                        14.,
+                                        if active { t.violet } else { t.text2 },
+                                    ))
+                                    .when(count > 0, |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(dp(11.5))
+                                                .text_color(if active { t.violet } else { t.faint })
+                                                .child(count.to_string()),
+                                        )
+                                    })
+                            })
                             .when(self.is_demo(), |d| {
                                 d.child(segment(
                                     "reply",

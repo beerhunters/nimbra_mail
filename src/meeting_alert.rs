@@ -104,7 +104,25 @@ pub fn start(cx: &mut App) {
                 false
             };
             if changed {
+                let tray_info = NEXT_MEETING.lock().ok().and_then(|slot| {
+                    slot.as_ref().map(|ev| {
+                        let diff = ev.start_ts - now;
+                        let when = if diff <= 30 {
+                            "Сейчас".to_string()
+                        } else {
+                            let mins = (diff + 30) / 60;
+                            format!("через {mins} мин")
+                        };
+                        let label = format!(
+                            "Подключиться ({when}): {} · {}",
+                            ev.title,
+                            ev.link.provider.label()
+                        );
+                        (label, ev.link.url.clone())
+                    })
+                });
                 let _ = cx.update(|cx| {
+                    crate::tray::set_next_meeting(tray_info);
                     if let Some(win) = crate::main_window(cx) {
                         let _ = win.update(cx, |_, _, cx| cx.notify());
                     }
@@ -149,13 +167,35 @@ fn alert_for(event: CalendarEvent, cx: &mut App) {
 
 fn countdown_text(start_ts: i64) -> String {
     let diff = start_ts - Local::now().timestamp();
-    if diff <= 20 {
-        "Начинается сейчас".to_string()
+    if diff <= 0 {
+        "Начинается сейчас!".to_string()
     } else {
-        let mins = (diff + 30) / 60;
-        format!("Через {mins} мин")
+        let mins = diff / 60;
+        let secs = diff % 60;
+        format!("Через {mins:02}:{secs:02}")
     }
 }
+
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+fn play_meeting_chime() {
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+    unsafe {
+        objc::rc::autoreleasepool(|| {
+            let name = c"Glass";
+            let ns_name: *mut Object =
+                msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
+            let sound: *mut Object = msg_send![class!(NSSound), soundNamed: ns_name];
+            if !sound.is_null() {
+                let _: bool = msg_send![sound, play];
+            }
+        });
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn play_meeting_chime() {}
 
 fn time_range(start_ts: i64, end_ts: i64) -> String {
     let fmt = |ts: i64| {
@@ -232,17 +272,24 @@ struct MeetingAlertView {
     event: CalendarEvent,
     countdown: SharedString,
     range: SharedString,
+    urgent: bool,
 }
 
 impl MeetingAlertView {
     fn new(event: CalendarEvent, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let countdown: SharedString = countdown_text(event.start_ts).into();
-        let range: SharedString = time_range(event.start_ts, event.end_ts).into();
         let start_ts = event.start_ts;
+        let now = Local::now().timestamp();
+        let mut chimed = now >= start_ts;
+        if chimed {
+            play_meeting_chime();
+        }
+        let countdown: SharedString = countdown_text(start_ts).into();
+        let range: SharedString = time_range(start_ts, event.end_ts).into();
+        let urgent = start_ts - now <= 30;
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_secs(15))
+                    .timer(Duration::from_secs(1))
                     .await;
                 let now = Local::now().timestamp();
                 // Auto-dismiss 5 minutes after the meeting started.
@@ -252,10 +299,16 @@ impl MeetingAlertView {
                     });
                     break;
                 }
+                if !chimed && now >= start_ts {
+                    chimed = true;
+                    play_meeting_chime();
+                }
                 let updated: SharedString = countdown_text(start_ts).into();
+                let is_urgent = start_ts - now <= 30;
                 if this
                     .update(cx, |this, cx| {
                         this.countdown = updated;
+                        this.urgent = is_urgent;
                         cx.notify();
                     })
                     .is_err()
@@ -269,6 +322,7 @@ impl MeetingAlertView {
             event,
             countdown,
             range,
+            urgent,
         }
     }
 }
@@ -323,7 +377,12 @@ impl Render for MeetingAlertView {
                                     .child(
                                         div()
                                             .text_size(px(11.5))
-                                            .text_color(t.text3)
+                                            .font_weight(if self.urgent {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .text_color(if self.urgent { t.rose } else { t.text3 })
                                             .child(meta),
                                     ),
                             )

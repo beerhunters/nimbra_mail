@@ -31,6 +31,7 @@ pub struct CalendarItem {
     /// Calendar color as `#rrggbb` (from `EKCalendar.color`), if available.
     pub color: Option<String>,
     pub location: Option<String>,
+    pub notes: Option<String>,
     pub link: Option<MeetingLink>,
 }
 
@@ -397,6 +398,17 @@ mod macos {
                                 location.as_deref(),
                                 notes.as_deref(),
                             );
+                            let notes_clean = notes
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| {
+                                    if s.chars().count() > 360 {
+                                        let cut: String = s.chars().take(360).collect();
+                                        format!("{cut}…")
+                                    } else {
+                                        s
+                                    }
+                                });
                             let cal_obj: *mut Object = msg_send![ev, calendar];
                             let calendar = if cal_obj.is_null() {
                                 String::new()
@@ -420,6 +432,7 @@ mod macos {
                                 calendar,
                                 color,
                                 location,
+                                notes: notes_clean,
                                 link,
                             });
                         }

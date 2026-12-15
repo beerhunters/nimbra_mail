@@ -4688,10 +4688,148 @@ impl Nimbra {
                                             )
                                         },
                                     )),
-                                ),
+                                )
+                                .when(!event.uid.is_empty(), |d| {
+                                    let chosen = self.rsvp_sent.get(&event.uid).copied();
+                                    let organizer = event
+                                        .organizer
+                                        .clone()
+                                        .filter(|o| o.contains('@'))
+                                        .unwrap_or_else(|| m.sender_address.to_string());
+                                    let fallback_subject = m.subject.to_string();
+                                    let account_for_rsvp = m.account.clone();
+                                    let ev_clone = event.clone();
+                                    let hover = t.hover;
+                                    d.children(
+                                        [
+                                            (crate::invite::Rsvp::Accepted, t.mint, "accept"),
+                                            (crate::invite::Rsvp::Tentative, t.amber, "tentative"),
+                                            (crate::invite::Rsvp::Declined, t.rose, "decline"),
+                                        ]
+                                        .into_iter()
+                                        .map(move |(rsvp, tint, tag)| {
+                                            let active = chosen == Some(rsvp);
+                                            let ev = ev_clone.clone();
+                                            let org = organizer.clone();
+                                            let subj = fallback_subject.clone();
+                                            let acc = account_for_rsvp.clone();
+                                            div()
+                                                .id((SharedString::from(format!("event-rsvp-{tag}-{i}")), i))
+                                                .h(dp(28.))
+                                                .px(dp(10.))
+                                                .rounded(dp(7.))
+                                                .border_1()
+                                                .border_color(if active { tint } else { t.border })
+                                                .bg(if active {
+                                                    tint.opacity(0.16)
+                                                } else {
+                                                    t.surface
+                                                })
+                                                .hover(move |s| {
+                                                    if active { s } else { s.bg(hover) }
+                                                })
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .text_size(dp(12.))
+                                                .font_weight(if active {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(if active { tint } else { t.text2 })
+                                                .child(rsvp.label())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.send_invite_rsvp(
+                                                        ev.clone(),
+                                                        org.clone(),
+                                                        subj.clone(),
+                                                        acc.clone(),
+                                                        rsvp,
+                                                        cx,
+                                                    );
+                                                }))
+                                        }),
+                                    )
+                                }),
                         )
                     }),
             )
+    }
+
+    fn send_invite_rsvp(
+        &mut self,
+        event: crate::invite::Event,
+        organizer: String,
+        fallback_subject: String,
+        account: Option<String>,
+        rsvp: crate::invite::Rsvp,
+        cx: &mut Context<Self>,
+    ) {
+        if !organizer.contains('@') {
+            self.notice = Some("Не указан адрес организатора встречи".into());
+            cx.notify();
+            return;
+        }
+        let Some(client) = self.client_for(account.as_deref()) else {
+            self.notice = Some("Аккаунт не подключён".into());
+            cx.notify();
+            return;
+        };
+        let attendee = self
+            .settings
+            .accounts
+            .iter()
+            .find(|a| a.id == account.as_deref().unwrap_or(&self.account_id))
+            .map(|a| a.email.clone())
+            .unwrap_or_default();
+        let title = event.title.clone().unwrap_or(fallback_subject);
+        let subject = format!("{}: {}", rsvp.subject_prefix(), title);
+        let body = format!(
+            "Ответ на приглашение «{}»: {}.",
+            title,
+            rsvp.subject_prefix()
+        );
+        let ics = crate::invite::build_rsvp_ics(&event, &attendee, rsvp);
+        let outgoing = mail::Outgoing {
+            to: organizer,
+            cc: String::new(),
+            bcc: String::new(),
+            subject,
+            body,
+            html: None,
+            files: vec![mail::OutgoingFile {
+                name: "invite.ics".to_string(),
+                mime: "text/calendar; charset=utf-8; method=REPLY".to_string(),
+                bytes: ics.into_bytes(),
+            }],
+            kept: Vec::new(),
+            reply: None,
+            from: None,
+            reply_to: None,
+        };
+        let uid = event.uid.clone();
+        self.rsvp_sent.insert(uid.clone(), rsvp);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { client.send_message(&outgoing) })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(_) => {
+                    this.notice =
+                        Some(format!("Ответ «{}» отправлен", rsvp.subject_prefix()).into());
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.rsvp_sent.remove(&uid);
+                    this.notice = Some(format!("Не удалось отправить ответ: {err}").into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Reads a calendar invitation's events (`event_cards`), through the account of the

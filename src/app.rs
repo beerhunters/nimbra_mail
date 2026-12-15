@@ -1022,6 +1022,7 @@ pub struct Nimbra {
     /// The events of each calendar invitation read this session (`invite.rs`), by message
     /// and attachment id: `None` while it is fetched, or when it could not be.
     invites: HashMap<(String, String), Option<Vec<crate::invite::Event>>>,
+    rsvp_sent: HashMap<String, crate::invite::Rsvp>,
     /// Where saved attachments go (Settings › General, `saving.rs`).
     save_to: crate::saving::SaveTo,
     /// The message window at the bottom (floats above the email, which is a native view)
@@ -1415,6 +1416,7 @@ pub struct Nimbra {
     pending_focus: Option<FocusHandle>,
     /// The list's Unread filter.
     unread_only: bool,
+    attachments_only: bool,
     /// Switched to Unread with a thread open that was read already: that thread, which is
     /// then not listed there (the open thread otherwise stays listed once read).
     unread_left_out: Option<ThreadKey>,
@@ -1826,6 +1828,7 @@ impl Nimbra {
             attachment_saved: HashMap::new(),
             attachment_files: HashMap::new(),
             invites: HashMap::new(),
+            rsvp_sent: HashMap::new(),
             save_to: crate::saving::load(),
             notice_window: None,
             suggest_window: None,
@@ -2052,6 +2055,7 @@ impl Nimbra {
             compose: None,
             pending_focus: None,
             unread_only: false,
+            attachments_only: false,
             unread_left_out: None,
             unread_return: None,
             removed_by: HashMap::new(),
@@ -3384,6 +3388,16 @@ impl Nimbra {
         self.focus.clone()
     }
 
+    fn account_color_of(&self, m: &Mail) -> Option<Hsla> {
+        let id = self.account_of(m);
+        self.settings
+            .accounts
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.color.as_deref())
+            .and_then(crate::theme::hex_color)
+    }
+
     fn theme(&self) -> Theme {
         let base = Theme::of(self.dark);
         if self.mailbox.is_every() {
@@ -3486,6 +3500,7 @@ impl Nimbra {
                 // The open thread stays listed under Unread even once it is read, unless it
                 // was read already when Unread was picked.
                 !self.done[i]
+                    && (!self.attachments_only || self.mails[i].has_attachments == Some(true))
                     && (!self.unread_only
                         || self.mails[i].unread
                         || (i == self.selected

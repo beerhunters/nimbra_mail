@@ -25,6 +25,8 @@ pub struct CalendarWindow {
     loading: bool,
     access: Access,
     last_gen: u64,
+    expanded: Option<String>,
+    copied_id: Option<String>,
     on_close: Option<Box<dyn Fn(&mut Window, &mut gpui::App) + 'static>>,
 }
 
@@ -44,6 +46,8 @@ impl CalendarWindow {
             loading: false,
             access,
             last_gen: calendar_macos::change_generation(),
+            expanded: None,
+            copied_id: None,
             on_close: Some(Box::new(on_close)),
         };
         this.reload(cx);
@@ -168,8 +172,11 @@ impl CalendarWindow {
         idx: usize,
         now_ts: i64,
         t: &Theme,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let active = !ev.all_day && ev.start_ts <= now_ts && now_ts <= ev.end_ts;
+        let is_expanded = self.expanded.as_deref() == Some(ev.id.as_str());
+        let is_copied = self.copied_id.as_deref() == Some(ev.id.as_str());
         let time_text: SharedString = if ev.all_day {
             "Весь день".into()
         } else {
@@ -187,29 +194,78 @@ impl CalendarWindow {
         }
         let subtitle: Option<SharedString> =
             (!subtitle_parts.is_empty()).then(|| subtitle_parts.join(" · ").into());
+        let ev_id = ev.id.clone();
 
-        let join_btn = ev.link.as_ref().map(|link| {
+        let action_row = ev.link.as_ref().map(|link| {
             let url = link.url.clone();
+            let copy_url = link.url.clone();
+            let copy_ev_id = ev.id.clone();
             let label: SharedString = format!("Подключиться · {}", link.provider.label()).into();
+            let hover = t.hover;
             div()
-                .id(("cal-join", idx))
                 .mt(px(6.))
                 .w_full()
-                .h(px(28.))
-                .rounded(px(7.))
-                .bg(t.violet)
-                .hover(|s| s.opacity(0.9))
-                .cursor_pointer()
                 .flex()
                 .items_center()
-                .justify_center()
-                .text_size(px(12.))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(gpui::white())
-                .child(label)
-                .on_click(move |_, _, _| {
-                    calendar_macos::open_meeting_url(&url);
-                })
+                .gap(px(6.))
+                .child(
+                    div()
+                        .id(("cal-join", idx))
+                        .flex_1()
+                        .h(px(28.))
+                        .rounded(px(7.))
+                        .bg(t.violet)
+                        .hover(|s| s.opacity(0.9))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(gpui::white())
+                        .child(label)
+                        .on_click(move |_, _, _| {
+                            calendar_macos::open_meeting_url(&url);
+                        }),
+                )
+                .child(
+                    div()
+                        .id(("cal-copy", idx))
+                        .px(px(9.))
+                        .h(px(28.))
+                        .rounded(px(7.))
+                        .bg(t.surface)
+                        .border_1()
+                        .border_color(t.border)
+                        .hover(move |s| s.bg(hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.5))
+                        .text_color(if is_copied { t.mint } else { t.text2 })
+                        .child(if is_copied { "✓" } else { "Копир." })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                copy_url.clone(),
+                            ));
+                            this.copied_id = Some(copy_ev_id.clone());
+                            cx.notify();
+                            let reset_id = copy_ev_id.clone();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_secs(2))
+                                    .await;
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.copied_id.as_deref() == Some(reset_id.as_str()) {
+                                        this.copied_id = None;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        })),
+                )
         });
 
         let accent = ev
@@ -218,7 +274,20 @@ impl CalendarWindow {
             .and_then(crate::theme::hex_color)
             .unwrap_or(t.violet);
 
+        let details = (is_expanded && ev.notes.is_some()).then(|| {
+            let notes: SharedString = ev.notes.clone().unwrap_or_default().into();
+            div()
+                .mt(px(4.))
+                .pt(px(5.))
+                .border_t_1()
+                .border_color(t.border)
+                .text_size(px(11.5))
+                .text_color(t.text2)
+                .child(notes)
+        });
+
         div()
+            .id(("cal-card", idx))
             .w_full()
             .rounded(px(10.))
             .bg(t.raised)
@@ -226,6 +295,15 @@ impl CalendarWindow {
             .border_color(if active { accent } else { t.border })
             .px(px(11.))
             .py(px(9.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.expanded.as_deref() == Some(ev_id.as_str()) {
+                    this.expanded = None;
+                } else {
+                    this.expanded = Some(ev_id.clone());
+                }
+                cx.notify();
+            }))
             .flex()
             .flex_row()
             .items_stretch()
@@ -264,7 +342,8 @@ impl CalendarWindow {
                             .text_ellipsis()
                             .child(sub)
                     }))
-                    .children(join_btn),
+                    .children(details)
+                    .children(action_row),
             )
             .into_any_element()
     }
@@ -281,26 +360,39 @@ impl CalendarWindow {
         let leading = first.weekday().num_days_from_monday() as usize;
         let total_cells = (leading + days_in_month).div_ceil(7) * 7;
 
-        let mut counts: BTreeMap<NaiveDate, usize> = BTreeMap::new();
+        let mut day_colors: BTreeMap<NaiveDate, Vec<gpui::Hsla>> = BTreeMap::new();
         for d in 0..days_in_month {
             let day = first + Duration::days(d as i64);
-            let c = self.events_on(day).len();
-            if c > 0 {
-                counts.insert(day, c);
+            let evs = self.events_on(day);
+            if !evs.is_empty() {
+                let mut cols: Vec<gpui::Hsla> = Vec::with_capacity(3);
+                for ev in evs.iter().take(3) {
+                    let c = ev
+                        .color
+                        .as_deref()
+                        .and_then(crate::theme::hex_color)
+                        .unwrap_or(t.violet);
+                    cols.push(c);
+                }
+                day_colors.insert(day, cols);
             }
         }
 
         let weekdays = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
-        let header_row = div().flex().w_full().children(weekdays.into_iter().map(|w| {
-            div()
-                .flex_1()
-                .py(px(3.))
-                .text_center()
-                .text_size(px(10.5))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(t.text3)
-                .child(w)
-        }));
+        let header_row = div()
+            .flex()
+            .w_full()
+            .children(weekdays.into_iter().enumerate().map(|(i, w)| {
+                let weekend = i >= 5;
+                div()
+                    .flex_1()
+                    .py(px(3.))
+                    .text_center()
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if weekend { t.rose.opacity(0.8) } else { t.text3 })
+                    .child(w)
+            }));
 
         let mut rows = Vec::new();
         for row_idx in 0..(total_cells / 7) {
@@ -314,10 +406,9 @@ impl CalendarWindow {
                 let day = first + Duration::days((cell_i - leading) as i64);
                 let is_today = day == today;
                 let is_selected = day == self.selected;
-                let count = counts.get(&day).copied().unwrap_or(0);
-                let dots = count.min(3);
+                let is_weekend = col >= 5;
+                let dots = day_colors.get(&day).cloned().unwrap_or_default();
                 let hover = t.hover;
-                let dot_color = if is_selected { gpui::white() } else { t.violet };
 
                 cells.push(
                     div()
@@ -362,6 +453,8 @@ impl CalendarWindow {
                                     gpui::white()
                                 } else if is_today {
                                     t.violet
+                                } else if is_weekend {
+                                    t.text3
                                 } else {
                                     t.text
                                 })
@@ -373,8 +466,9 @@ impl CalendarWindow {
                                 .flex()
                                 .items_center()
                                 .gap(px(2.))
-                                .children((0..dots).map(move |_| {
-                                    div().w(px(3.5)).h(px(3.5)).rounded_full().bg(dot_color)
+                                .children(dots.into_iter().map(move |dot_c| {
+                                    let bg = if is_selected { gpui::white() } else { dot_c };
+                                    div().w(px(3.5)).h(px(3.5)).rounded_full().bg(bg)
                                 })),
                         )
                         .into_any_element(),
@@ -393,16 +487,43 @@ impl CalendarWindow {
                 .child("На этот день событий нет")
                 .into_any_element()
         } else {
+            let show_now_line = self.selected == today;
+            let mut now_inserted = false;
+            let mut cards: Vec<AnyElement> = Vec::with_capacity(day_items.len() + 1);
+            let now_marker = |t: &Theme, now_ts: i64| {
+                let label: SharedString = format!("Сейчас · {}", fmt_hhmm(now_ts)).into();
+                div()
+                    .w_full()
+                    .py(px(2.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().size(px(6.)).rounded_full().bg(t.rose))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.rose)
+                            .child(label),
+                    )
+                    .child(div().flex_1().h(px(1.)).bg(t.rose.opacity(0.45)))
+                    .into_any_element()
+            };
+            for (i, ev) in day_items.into_iter().enumerate() {
+                if show_now_line && !now_inserted && !ev.all_day && ev.start_ts > now_ts {
+                    cards.push(now_marker(t, now_ts));
+                    now_inserted = true;
+                }
+                cards.push(self.render_event_card(ev, i, now_ts, t, cx));
+            }
+            if show_now_line && !now_inserted {
+                cards.push(now_marker(t, now_ts));
+            }
             div()
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .children(
-                    day_items
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, ev)| self.render_event_card(ev, i, now_ts, t)),
-                )
+                .children(cards)
                 .into_any_element()
         };
 

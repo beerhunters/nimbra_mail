@@ -4,7 +4,7 @@
 
 #![allow(unexpected_cfgs)] // emitted by the objc crate's macros
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use objc::declare::ClassDecl;
 use objc::runtime::{Class, Object, Sel};
@@ -28,6 +28,10 @@ thread_local! {
     static ITEM: Cell<usize> = const { Cell::new(0) };
     /// Latest unread count shown next to the menu bar icon.
     static UNREAD: Cell<u32> = const { Cell::new(0) };
+    /// Dynamic menu item + separator for the next upcoming meeting.
+    static MEETING_ITEM: Cell<usize> = const { Cell::new(0) };
+    static MEETING_SEP: Cell<usize> = const { Cell::new(0) };
+    static MEETING_INFO: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
 }
 
 /// An NSString of `text` (autoreleased).
@@ -43,6 +47,21 @@ unsafe fn ns_string(text: &str) -> *mut Object {
 
 extern "C" fn open(_: &Object, _: Sel, _: *mut Object) {
     post(Event::Tray(Clicked::Open));
+}
+
+extern "C" fn compose(_: &Object, _: Sel, _: *mut Object) {
+    post(Event::Tray(Clicked::Compose));
+}
+
+extern "C" fn calendar(_: &Object, _: Sel, _: *mut Object) {
+    post(Event::Tray(Clicked::Calendar));
+}
+
+extern "C" fn join_meeting(_: &Object, _: Sel, _: *mut Object) {
+    let url = MEETING_INFO.with(|slot| slot.borrow().as_ref().map(|(_, u)| u.clone()));
+    if let Some(url) = url {
+        crate::calendar_macos::open_meeting_url(&url);
+    }
 }
 
 extern "C" fn check(_: &Object, _: Sel, _: *mut Object) {
@@ -62,6 +81,18 @@ fn target() -> Option<*mut Object> {
             decl.add_method(
                 sel!(openNimbra:),
                 open as extern "C" fn(&Object, Sel, *mut Object),
+            );
+            decl.add_method(
+                sel!(composeNimbra:),
+                compose as extern "C" fn(&Object, Sel, *mut Object),
+            );
+            decl.add_method(
+                sel!(openCalendar:),
+                calendar as extern "C" fn(&Object, Sel, *mut Object),
+            );
+            decl.add_method(
+                sel!(joinMeeting:),
+                join_meeting as extern "C" fn(&Object, Sel, *mut Object),
             );
             decl.add_method(
                 sel!(checkMail:),
@@ -128,8 +159,24 @@ pub fn install(labels: Labels) -> bool {
         apply_unread(item, UNREAD.with(Cell::get));
         let menu: *mut Object = msg_send![class!(NSMenu), new];
         let empty = ns_string("");
+        // Dynamic upcoming meeting item (hidden when no meeting is within 60 min).
+        let meeting_entry: *mut Object = msg_send![class!(NSMenuItem), alloc];
+        let meeting_entry: *mut Object = msg_send![meeting_entry,
+            initWithTitle: empty action: sel!(joinMeeting:) keyEquivalent: empty];
+        let _: () = msg_send![meeting_entry, setTarget: target];
+        let _: () = msg_send![meeting_entry, setHidden: true];
+        let _: () = msg_send![menu, addItem: meeting_entry];
+        let meeting_sep: *mut Object = msg_send![class!(NSMenuItem), separatorItem];
+        let _: () = msg_send![meeting_sep, setHidden: true];
+        let _: () = msg_send![menu, addItem: meeting_sep];
+        MEETING_ITEM.with(|m| m.set(meeting_entry as usize));
+        MEETING_SEP.with(|m| m.set(meeting_sep as usize));
+        let _: () = msg_send![meeting_entry, release];
+
         for (label, action) in [
             (labels.open.as_str(), Some(sel!(openNimbra:))),
+            ("Новое письмо", Some(sel!(composeNimbra:))),
+            ("Календарь", Some(sel!(openCalendar:))),
             (labels.check.as_str(), Some(sel!(checkMail:))),
             ("", None),
             (labels.quit.as_str(), Some(sel!(quitNimbra:))),
@@ -149,12 +196,15 @@ pub fn install(labels: Labels) -> bool {
         let _: () = msg_send![item, setMenu: menu];
         let _: () = msg_send![menu, release];
         ITEM.with(|i| i.set(item as usize));
+        apply_next_meeting();
     }
     true
 }
 
 /// Takes the icon out of the menu bar.
 pub fn remove() {
+    MEETING_ITEM.with(|m| m.set(0));
+    MEETING_SEP.with(|m| m.set(0));
     let item = ITEM.with(|i| i.replace(0)) as *mut Object;
     if item.is_null() {
         return;
@@ -196,6 +246,34 @@ unsafe fn apply_unread(item: *mut Object, count: u32) {
             let tip = format!("Nimbra — {count} непрочитанных");
             let _: () = msg_send![button, setTitle: ns_string(&title)];
             let _: () = msg_send![button, setToolTip: ns_string(&tip)];
+        }
+    }
+}
+
+/// Updates the dynamic upcoming-meeting item in the menu bar dropdown.
+pub fn set_next_meeting(info: Option<(String, String)>) {
+    MEETING_INFO.with(|slot| *slot.borrow_mut() = info);
+    unsafe { apply_next_meeting() };
+}
+
+unsafe fn apply_next_meeting() {
+    let entry = MEETING_ITEM.with(Cell::get) as *mut Object;
+    let sep = MEETING_SEP.with(Cell::get) as *mut Object;
+    if entry.is_null() || sep.is_null() {
+        return;
+    }
+    let label = MEETING_INFO.with(|slot| slot.borrow().as_ref().map(|(l, _)| l.clone()));
+    unsafe {
+        match label {
+            Some(title) => {
+                let _: () = msg_send![entry, setTitle: ns_string(&title)];
+                let _: () = msg_send![entry, setHidden: false];
+                let _: () = msg_send![sep, setHidden: false];
+            }
+            None => {
+                let _: () = msg_send![entry, setHidden: true];
+                let _: () = msg_send![sep, setHidden: true];
+            }
         }
     }
 }
