@@ -1545,7 +1545,28 @@ impl Client {
         {
             return Ok(folder);
         }
-        let _ = connection.session.create("Archive");
+        // Some IMAP servers (e.g. Yandex Mail) reject creating a folder literally named "Archive"
+        // or require the server's namespace prefix. Try standard names in order.
+        for candidate in ["Archive", "Archived", "Архив"] {
+            let wire = self
+                .hierarchy
+                .lock()
+                .unwrap()
+                .folder(candidate)
+                .unwrap_or_else(|_| encode_utf7(candidate));
+            match connection.session.create(&wire) {
+                Ok(()) => {
+                    let _ = connection.session.subscribe(&wire);
+                    *self.folders.lock().unwrap() = None;
+                    if let Some(folder) = self.folder(connection, Role::Archive)? {
+                        return Ok(folder);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("nimbra: imap create archive {candidate:?} ({wire}) failed: {err}");
+                }
+            }
+        }
         *self.folders.lock().unwrap() = None;
         self.folder(connection, Role::Archive)?
             .ok_or_else(|| anyhow!("There is no Archive folder, and one could not be made."))
@@ -6286,13 +6307,15 @@ fn role_by_name(name: &str, delimiter: Option<&str>) -> Role {
     if !top {
         return Role::Label;
     }
-    let last = parts.last().copied().unwrap_or(name).to_ascii_lowercase();
+    let raw_last = parts.last().copied().unwrap_or(name);
+    let last = decode_utf7(raw_last).to_lowercase();
     match last.as_str() {
-        "sent" | "sent items" | "sent messages" | "sent mail" => Role::Sent,
-        "drafts" | "draft" => Role::Drafts,
-        "trash" | "deleted items" | "deleted messages" | "bin" => Role::Trash,
-        "junk" | "spam" | "junk e-mail" | "junk email" | "bulk mail" => Role::Junk,
-        "archive" | "archives" | "archived" => Role::Archive,
+        "sent" | "sent items" | "sent messages" | "sent mail" | "отправленные" => Role::Sent,
+        "drafts" | "draft" | "черновики" => Role::Drafts,
+        "trash" | "deleted items" | "deleted messages" | "bin" | "удаленные" | "удалённые"
+        | "корзина" => Role::Trash,
+        "junk" | "spam" | "junk e-mail" | "junk email" | "bulk mail" | "спам" => Role::Junk,
+        "archive" | "archives" | "archived" | "архив" => Role::Archive,
         _ => Role::Label,
     }
 }
