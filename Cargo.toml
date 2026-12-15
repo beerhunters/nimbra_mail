@@ -11,7 +11,7 @@ rust-version = "1.100"
 # The mail engine, shared with the iOS app (github.com/nimbra-mail/core), pinned to a
 # release tag. To build against a local checkout in ../core instead, run
 # `scripts/local-core.sh on` (a gitignored Cargo patch; see docs/development.md).
-nimbra-core = { git = "https://github.com/nimbra-mail/core", tag = "v0.1.77" }
+nimbra-core = { path = "crates/nimbra-core" }
 anyhow = "1.0.105"
 base64 = "0.22"
 # With month and day names in each language Nimbra speaks, for dates off macOS (`when.rs`).
@@ -62,7 +62,7 @@ rmcp = { version = "~3.13", default-features = false, features = ["client", "ser
 # Reads the translations' syntax, to check every language's messages against English's.
 fluent-syntax = "0.12"
 # The same engine with its test helpers (temporary stores), for the app's own tests.
-nimbra-core = { git = "https://github.com/nimbra-mail/core", tag = "v0.1.77", features = ["test-support"] }
+nimbra-core = { path = "crates/nimbra-core", features = ["test-support"] }
 # GPUI's test app and windows (`TestAppContext`), to drive the app's views in tests.
 gpui = { version = "0.3.0", default-features = false, features = ["test-support"] }
 

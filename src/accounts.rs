@@ -859,6 +859,7 @@ impl Nimbra {
                     oauth: None,
                     aliases: Vec::new(),
                     jmap: None,
+                    ews: None,
                     own: Default::default(),
                 });
                 self.start_first_sync(&id, cx);
@@ -1685,6 +1686,10 @@ pub(super) fn stored_connection(
         AccountKind::Jmap => {
             nimbra_core::accounts::jmap_connection(account, crate::jmap::stored_token(&account.id)?)
         }
+        AccountKind::Ews => nimbra_core::accounts::ews_connection(
+            account,
+            nimbra_core::ews::stored_password(&account.id)?,
+        ),
         _ => nimbra_core::accounts::imap_connection(
             account,
             stored_credential(&account.id, microsoft)?,

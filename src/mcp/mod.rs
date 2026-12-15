@@ -342,6 +342,7 @@ pub fn linked(
                 Kind::Microsoft => "microsoft",
                 Kind::Imap => "imap",
                 Kind::Jmap => "jmap",
+                Kind::Ews => "ews",
             };
             Some(Linked {
                 id: account.id.clone(),

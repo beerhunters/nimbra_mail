@@ -73,11 +73,13 @@ pub(super) struct AccountSheet {
     /// The first step, for a new account: Google, Microsoft or another address, as cards.
     /// Another address shows the form, with Back.
     choosing: bool,
-    /// The cards' Tab stops (Google, Microsoft, another address).
-    choices: [FocusHandle; 3],
+    /// The cards' Tab stops (Google, Microsoft, Exchange, another address).
+    choices: [FocusHandle; 4],
     /// The form is for Gmail with an app password (the Google card, while Google's own
     /// sign-in is closed to new accounts).
     gmail: bool,
+    /// The form is for an on-premise Exchange (EWS) account.
+    ews: bool,
     /// The form is for a JMAP account: an address found to have JMAP, or signing in again to
     /// a JMAP account. Fastmail's takes an API token in the password field; any other
     /// server's takes the password, or an API key where the server makes them.
@@ -248,13 +250,18 @@ impl Nimbra {
         let mut manual = false;
         let mut security = (Security::Tls, Security::Tls);
         let mut certificates = (None, None);
-        let (mut jmap, mut fastmail) = (false, false);
+        let (mut jmap, mut fastmail, mut ews) = (false, false, false);
         if let Some(account) = for_account
             .as_deref()
             .and_then(|id| self.settings.accounts.iter().find(|a| a.id == id))
         {
             let address = account.email.clone();
             email.update(cx, |input, cx| input.set(address, usize::MAX, cx));
+            if let Some(server) = &account.ews {
+                ews = true;
+                imap_host.update(cx, |input, cx| input.set(server.host.clone(), usize::MAX, cx));
+                username.update(cx, |input, cx| input.set(server.username.clone(), usize::MAX, cx));
+            }
             if let Some(server) = &account.jmap {
                 (jmap, fastmail) = (true, server.is_fastmail());
                 let hint = if fastmail {
@@ -301,7 +308,7 @@ impl Nimbra {
                     let email = this
                         .account_sheet
                         .as_ref()
-                        .is_some_and(|sheet| sheet.email == input);
+                        .is_some_and(|sheet| sheet.email == input && !sheet.ews);
                     if email {
                         this.look_up_jmap(cx);
                     }
@@ -316,6 +323,7 @@ impl Nimbra {
         .map(|input| cx.subscribe(input, enter))
         .collect();
         let choices = [
+            cx.focus_handle().tab_stop(true),
             cx.focus_handle().tab_stop(true),
             cx.focus_handle().tab_stop(true),
             cx.focus_handle().tab_stop(true),
@@ -338,6 +346,7 @@ impl Nimbra {
             choosing,
             choices,
             gmail: false,
+            ews,
             jmap,
             conversion: None,
             fastmail,
@@ -522,6 +531,45 @@ impl Nimbra {
         {
             sheet.error = Some(why.into());
             cx.notify();
+            return;
+        }
+        if sheet.ews {
+            let host = sheet.imap_host.read(cx).text().trim().to_string();
+            let user = sheet.username.read(cx).text().trim().to_string();
+            let user = if user.is_empty() { email.clone() } else { user };
+            let server = nimbra_core::ews::Server::new(&host, &user);
+            if let Err(error) = server.check() {
+                sheet.error = Some(error_text(&error).into());
+                cx.notify();
+                return;
+            }
+            if password.trim().is_empty() {
+                sheet.error = Some(t!("accounts-type-password").into());
+                sheet.retype_password(&mut self.pending_focus, cx);
+                cx.notify();
+                return;
+            }
+            sheet.busy = true;
+            sheet.microsoft = false;
+            sheet.error = None;
+            sheet.attempt = next_attempt();
+            let attempt = sheet.attempt;
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let check_server = server.clone();
+                let check_password = password.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        nimbra_core::ews::check_login(&check_server, &check_password)
+                    })
+                    .await;
+                this.update(cx, |this, cx| {
+                    this.ews_checked(attempt, email, server, password, res, cx);
+                })
+                .ok();
+            })
+            .detach();
             return;
         }
         if sheet.jmap {
@@ -900,6 +948,7 @@ impl Nimbra {
                     oauth,
                     aliases: Vec::new(),
                     jmap: None,
+                    ews: None,
                     own: Default::default(),
                 });
                 self.start_first_sync(&id, cx);
@@ -1055,6 +1104,7 @@ impl Nimbra {
                     oauth: None,
                     aliases: Vec::new(),
                     jmap: Some(server),
+                    ews: None,
                     own: Default::default(),
                 };
                 self.settings.accounts.push(account.clone());
@@ -1069,6 +1119,107 @@ impl Nimbra {
         self.others.remove(&id);
         self.reset_account(id, cx);
         self.connection = nimbra_core::accounts::jmap_connection(&account, Some(token));
+        self.status = Status::Loading;
+        self.open_store(cx);
+        cx.notify();
+    }
+
+    fn ews_checked(
+        &mut self,
+        attempt: u64,
+        email: String,
+        server: nimbra_core::ews::Server,
+        password: String,
+        result: anyhow::Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sheet) = self.account_sheet.as_mut().filter(|s| s.attempt == attempt) else {
+            return;
+        };
+        if let Err(error) = result {
+            sheet.busy = false;
+            sheet.error = Some(error_text(&error).into());
+            sheet.retype_password(&mut self.pending_focus, cx);
+            cx.notify();
+            return;
+        }
+        let id = match sheet.for_account.clone() {
+            Some(id) => id,
+            None => match mail::new_account_id() {
+                Ok(id) => id,
+                Err(error) => {
+                    sheet.busy = false;
+                    sheet.error = Some(error_text(&error).into());
+                    cx.notify();
+                    return;
+                }
+            },
+        };
+        let save_id = id.clone();
+        let save_password = password.clone();
+        cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async move { nimbra_core::ews::save_password(&save_id, &save_password) })
+                .await;
+            this.update(cx, |this, cx| match saved {
+                Ok(()) => this.ews_account_kept(id, email, server, password, cx),
+                Err(error) => {
+                    if let Some(sheet) = this
+                        .account_sheet
+                        .as_mut()
+                        .filter(|s| s.attempt == attempt)
+                    {
+                        sheet.busy = false;
+                        sheet.error = Some(error_text(&error).into());
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn ews_account_kept(
+        &mut self,
+        id: String,
+        email: String,
+        server: nimbra_core::ews::Server,
+        password: String,
+        cx: &mut Context<Self>,
+    ) {
+        let account = match self.settings.accounts.iter_mut().find(|a| a.id == id) {
+            Some(entry) => {
+                entry.email = email;
+                entry.ews = Some(server);
+                entry.clone()
+            }
+            None => {
+                let account = AccountRef {
+                    nickname: String::new(),
+                    color: None,
+                    id: id.clone(),
+                    email,
+                    name: String::new(),
+                    servers: None,
+                    oauth: None,
+                    aliases: Vec::new(),
+                    jmap: None,
+                    ews: Some(server),
+                    own: Default::default(),
+                };
+                self.settings.accounts.push(account.clone());
+                self.start_first_sync(&id, cx);
+                account
+            }
+        };
+        self.settings.active = id.clone();
+        self.save_settings(cx);
+        self.close_account_sheet(cx);
+        self.others.remove(&id);
+        self.reset_account(id, cx);
+        self.connection = nimbra_core::accounts::ews_connection(&account, Some(password));
         self.status = Status::Loading;
         self.open_store(cx);
         cx.notify();
@@ -1134,6 +1285,7 @@ impl Nimbra {
                     &match () {
                         _ if asking_again => t!("app-status-sign-in-again"),
                         _ if sheet.gmail => "Gmail".into(),
+                        _ if sheet.ews => "Exchange (EWS)".into(),
                         _ if sheet.jmap && sheet.fastmail => "Fastmail".into(),
                         _ if sheet.jmap => "JMAP".into(),
                         _ => t!("accounts-another-address"),
@@ -1449,6 +1601,10 @@ impl Nimbra {
                 },
                 &sheet.password,
             ))
+            .when(sheet.ews, |d| {
+                d.child(field("Сервер Exchange", &sheet.imap_host))
+                    .child(field("Домен\\Логин (или Email)", &sheet.username))
+            })
             .when(sheet.manual, |d| {
                 d.child(field(&t!("accounts-user-name"), &sheet.username))
                     .child(server_row(
@@ -2486,6 +2642,7 @@ fn already_here(accounts: &[AccountRef], email: &str) -> Option<SharedString> {
 enum Choice {
     Google,
     Microsoft,
+    Exchange,
     Other,
 }
 
@@ -2495,7 +2652,8 @@ impl Choice {
         match self {
             Choice::Google => 0,
             Choice::Microsoft => 1,
-            Choice::Other => 2,
+            Choice::Exchange => 2,
+            Choice::Other => 3,
         }
     }
 }
@@ -2520,6 +2678,7 @@ impl Nimbra {
         if self.microsoft.is_some() {
             choices.push(Choice::Microsoft);
         }
+        choices.push(Choice::Exchange);
         choices.push(Choice::Other);
         choices
     }
@@ -2572,6 +2731,24 @@ impl Nimbra {
                 cx.notify();
             }
             Choice::Microsoft => self.continue_with_microsoft(cx),
+            Choice::Exchange => {
+                sheet.choosing = false;
+                sheet.ews = true;
+                sheet.manual = false;
+                sheet.error = None;
+                sheet
+                    .email
+                    .update(cx, |input, cx| input.set_placeholder("user@company.ru", cx));
+                sheet.imap_host.update(cx, |input, cx| {
+                    input.set_placeholder("mailbox.company.ru", cx)
+                });
+                sheet.username.update(cx, |input, cx| {
+                    input.set_placeholder("domain\\login", cx)
+                });
+                let email = sheet.email.read(cx).focus_handle(cx);
+                self.account_sheet_focus(email);
+                cx.notify();
+            }
             Choice::Other => {
                 sheet.choosing = false;
                 sheet.error = None;
@@ -2638,6 +2815,7 @@ impl Nimbra {
             input.update(cx, |input, cx| input.set(String::new(), 0, cx));
         }
         sheet.manual = false;
+        sheet.ews = false;
         sheet.imap_security = Security::Tls;
         sheet.smtp_security = Security::Tls;
         sheet.slid = [(None, 0); 2];
@@ -2697,6 +2875,11 @@ impl Nimbra {
                     Choice::Microsoft => (
                         "Microsoft".into(),
                         t!("accounts-card-microsoft"),
+                        microsoft_logo(9.).into_any_element(),
+                    ),
+                    Choice::Exchange => (
+                        "Exchange (EWS)".into(),
+                        "Корпоративный Exchange Server".into(),
                         microsoft_logo(9.).into_any_element(),
                     ),
                     Choice::Other => (
@@ -2765,6 +2948,13 @@ impl Nimbra {
         let Some(sheet) = &self.account_sheet else {
             return div().into_any_element();
         };
+        if sheet.ews {
+            return meta(
+                "Подключение к корпоративному Exchange по протоколу EWS (HTTPS).",
+                t.text3,
+            )
+            .into_any_element();
+        }
         if sheet.jmap {
             let actions = sheet.fastmail.then(|| {
                 link_button(

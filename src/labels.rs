@@ -181,7 +181,7 @@ impl Nimbra {
             .filter_map(|a| match a.kind() {
                 AccountKind::Gmail => Some((a, AliasSource::Gmail)),
                 AccountKind::Jmap => Some((a, AliasSource::Jmap)),
-                AccountKind::Imap | AccountKind::Microsoft => None,
+                AccountKind::Imap | AccountKind::Microsoft | AccountKind::Ews => None,
             })
             .filter(|(a, _)| {
                 self.send_as_asked

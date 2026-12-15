@@ -55,6 +55,8 @@ pub(super) struct Composer {
     pub(super) chips: [Vec<String>; 3],
     /// Address suggestions under a recipient field.
     pub(super) suggest: Option<Suggest>,
+    /// Generation counter for debounced Exchange directory (GAL) lookups.
+    pub(super) directory_serial: u64,
     /// Files picked or dropped in.
     pub(super) files: Vec<mail::OutgoingFile>,
     /// The attachment row shows every line of chips, not only the first.
@@ -689,6 +691,7 @@ impl Nimbra {
             from_focus: cx.focus_handle(),
             chips: Default::default(),
             suggest: None,
+            directory_serial: 0,
             files: Vec::new(),
             files_open: false,
             files_fold: Default::default(),
@@ -3364,6 +3367,7 @@ impl Nimbra {
         {
             composer.chipify(field, false, cx);
         }
+        let mut directory_query: Option<(String, Vec<String>)> = None;
         let suggest = match field {
             Field::To | Field::Cc | Field::Bcc => self
                 .compose
@@ -3391,6 +3395,9 @@ impl Nimbra {
                                 .map(|chip| mail::address_of(chip).to_lowercase()),
                         )
                         .collect();
+                    if token.chars().count() >= 2 {
+                        directory_query = Some((token.clone(), present.clone()));
+                    }
                     let people = self.match_contacts(&token, &present);
                     (!people.is_empty()).then_some(Suggest {
                         field,
@@ -3400,8 +3407,83 @@ impl Nimbra {
                 }),
             _ => None,
         };
+        let mut dir_lookup: Option<(u64, Arc<mail::Client>, String, Vec<String>)> = None;
         if let Some(composer) = &mut self.compose {
             composer.suggest = suggest;
+            composer.directory_serial = composer.directory_serial.wrapping_add(1);
+            let serial = composer.directory_serial;
+            if let Some((token, present)) = directory_query {
+                let acct_id = composer
+                    .account
+                    .clone()
+                    .unwrap_or_else(|| self.account_id.clone());
+                if self.kind_of(&acct_id) == Some(AccountKind::Ews)
+                    && let Some(client) = self.client_for(Some(&acct_id))
+                {
+                    dir_lookup = Some((serial, client, token, present));
+                }
+            }
+        }
+        if let Some((serial, client, token, present)) = dir_lookup {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let still_current = this
+                    .read_with(cx, |this, _| {
+                        this.compose
+                            .as_ref()
+                            .is_some_and(|c| c.directory_serial == serial)
+                    })
+                    .unwrap_or(false);
+                if !still_current {
+                    return;
+                }
+                let found = cx
+                    .background_executor()
+                    .spawn(async move { client.resolve_names(&token).unwrap_or_default() })
+                    .await;
+                if found.is_empty() {
+                    return;
+                }
+                let _ = this.update(cx, |this, cx| {
+                    let Some(composer) = &mut this.compose else {
+                        return;
+                    };
+                    if composer.directory_serial != serial {
+                        return;
+                    }
+                    let entry = composer.suggest.get_or_insert_with(|| Suggest {
+                        field,
+                        people: Vec::new(),
+                        selected: 0,
+                    });
+                    if entry.field != field {
+                        return;
+                    }
+                    for person in found {
+                        let lower = person.address.to_lowercase();
+                        if present.iter().any(|p| p == &lower)
+                            || entry
+                                .people
+                                .iter()
+                                .any(|p| p.address.eq_ignore_ascii_case(&person.address))
+                        {
+                            continue;
+                        }
+                        if entry.people.len() >= 8 {
+                            break;
+                        }
+                        entry.people.push(person);
+                    }
+                    if entry.people.is_empty() {
+                        composer.suggest = None;
+                    }
+                    this.composer_changed(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         self.composer_changed(cx);
         cx.notify();
@@ -5993,6 +6075,7 @@ mod tests {
             oauth: None,
             aliases: Vec::new(),
             jmap: None,
+            ews: None,
             own: Default::default(),
         };
         for (address, name) in aliases {

@@ -1,0 +1,70 @@
+[package]
+name = "nimbra-core"
+version = "0.1.77"
+edition = "2024"
+description = "Nimbra's mail engine, without any UI: providers (Gmail, Microsoft, IMAP and SMTP), MIME, discovery, the encrypted store, sending, contacts, signatures and preferences."
+license = "MIT"
+publish = false
+
+[features]
+# Temporary stores and the like, for the app's own tests.
+test-support = []
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+chrono = "0.4.45"
+futures = "0.3"
+getrandom = "0.2"
+html2text = "0.17.4"
+# Width and height from an image's header, to refuse pictures too small to show.
+imagesize = { version = "0.15.0", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
+# IMAP for accounts that are not Gmail. Without its own TLS: `tls.rs` gives it rustls.
+imap = { version = "=3.0.0-alpha.15", default-features = false }
+# Its protocol types (folder attributes, appended UIDs), which it does not re-export.
+imap-proto = "0.16"
+mail-parser = { version = "0.11", features = ["full_encoding"] }
+# The Public Suffix List, compiled in: a sender's organisational domain (`mail::organisation`).
+psl = "2.1.266"
+# Draws SVG logos and icons into PNGs, without text, raster images or file access.
+resvg = { version = "0.50.0", default-features = false }
+# The XML parser resvg uses, to check an SVG is plain drawing before it is drawn.
+roxmltree = "0.21.2"
+# IMAP and SMTP TLS, on aws-lc-rs for the post-quantum key exchange (`tls.rs`). HTTPS (ureq)
+# takes the same settings (`tls::https_config`).
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+scraper = "0.29.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+ureq = { version = "2", features = ["json"] }
+url = "2.5.9"
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+webpki-roots = "1"
+# The mail database (`mailstore`): SQLite with SQLCipher, on CommonCrypto on Apple targets
+# (no OpenSSL; never build with OPENSSL_DIR set, which would link it instead) and on
+# OpenSSL's libcrypto on Linux and Windows.
+rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher"] }
+# The operating system's certificate check, for a certificate none of Mozilla's roots signed
+# (`tls::Trust`): roots that antivirus or a work network installed in the system.
+rustls-platform-verifier = "0.7"
+
+# Linux keeps sign-ins in the Secret Service (GNOME Keyring, KWallet) over D-Bus: zbus, in
+# Rust, so nothing links libdbus. Without these, keyring falls back to a store in memory and
+# every sign-in is lost on quit.
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }
+# The same Secret Service client keyring uses, to make the default collection when a desktop
+# that logged in without a password has none (`secret_store`).
+secret-service = { version = "4", features = ["rt-async-io-crypto-rust"] }
+
+[dev-dependencies]
+# Already built for `imap`: the push server's own format regexes, checked against ours.
+regex = "1"
+
+# Android has neither CommonCrypto nor a system libcrypto to link: SQLCipher gets OpenSSL's
+# libcrypto built from source into the engine (`scripts/build-android-core.sh`).
+[target.'cfg(target_os = "android")'.dependencies]
+rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher-vendored-openssl"] }

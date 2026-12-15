@@ -1,0 +1,10637 @@
+//! Mail over IMAP (reading) and SMTP (sending), for accounts that are not Gmail: Zoho,
+//! iCloud, Fastmail, a company's own server. It gives the app the same model Gmail does.
+//!
+//! - Folders are labels: INBOX, Sent (SENT), Drafts (DRAFT), Trash (TRASH), Junk (SPAM),
+//!   Archive (ARCHIVE), and every other folder a label of its own. A message in two folders
+//!   is one message with two labels, as Gmail is over IMAP. Taking the last label off a
+//!   message moves it to Archive, which is what Done is.
+//! - \Seen and \Flagged are UNREAD and STARRED.
+//! - Threads are built here, from Message-ID, In-Reply-To and References.
+//! - A local index (the newest few hundred messages of each folder, more as the list is
+//!   scrolled) is kept in the account's encrypted store, and comparing it with the server
+//!   is the change feed: each difference found moves its position on by one.
+//! - Where the server has CONDSTORE (RFC 7162), a look at a folder asks only for the flags
+//!   that changed since the last one, and a folder where nothing moved is skipped.
+//! - Where it has IDLE (RFC 2177), a second connection waits on the inbox in a thread of
+//!   its own and wakes the app as soon as the server says something changed.
+//!
+//! Security notes:
+//! - Every connection is TLS (`tls.rs`): from the start, or after STARTTLS, which is
+//!   required. The password (or, for a Microsoft account, its access token, with
+//!   AUTHENTICATE XOAUTH2) is only ever sent over it, and is never logged.
+//! - Everything put into a command (folder names, search words) is checked or quoted, and
+//!   ids handed back by the app are parsed strictly.
+//! - Mail is parsed by `mime.rs`, which treats it as hostile input.
+//! - The IDLE thread holds a copy of the credential (to sign in again after a drop) and
+//!   nothing else of the client; it stops when the client goes. A refused password stops
+//!   it for good, so it never tries the same wrong password again and again. A refused
+//!   token is dropped and a new one asked for at the next try; a sign-in Microsoft has
+//!   ended stops it for good.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::mail::{
+    Change, Changes, Draft, DraftGone, Errors, HistoryExpired, Label, MayHaveArrived, Message, Met,
+    Offline, Outgoing, OutgoingFile, Person, Provider, RateLimited, SavedDraft, SearchCount,
+    SignedOut, Summary, View,
+};
+use crate::query::{Flag, Place, Query, Term, What};
+use crate::servers::{Secret, Security, Server, Servers};
+use crate::store::Store;
+use crate::tls::{self, TlsStream};
+
+type Session = ::imap::Session<TlsStream>;
+
+/// How many of a folder's newest messages are indexed at first: one FETCH, so a first
+/// page shows after it alone, however large the folder.
+const FIRST: usize = 100;
+/// How many older ones are added each time the list needs more, or the inbox is filled
+/// (`WINDOW`).
+const MORE: usize = 100;
+/// How many of the inbox's newest messages are indexed in the background after its first
+/// page (`MORE` a look), so a scroll down finds them here.
+const WINDOW: usize = 300;
+/// A connection unused this long is asked a NOOP before it is used: a router or a sleep
+/// can drop one without a word, and a read on it would wait `tls::IO_TIMEOUT` to find out.
+const PROBE_AFTER: Duration = Duration::from_secs(60);
+/// How long that NOOP is given.
+const PROBE_WAIT: Duration = Duration::from_secs(5);
+/// A sign-in that has not answered in this long gets a second one beside it, on a new
+/// connection; the first to sign in is used.
+const HEDGE_AFTER: Duration = Duration::from_secs(10);
+/// The most folders indexed for their labels (beyond the special ones).
+const MAX_LABEL_FOLDERS: usize = 60;
+/// The newest matches of a search taken from each folder.
+const SEARCH_MATCHES: usize = 200;
+/// The most replies to an old thread found in Sent or Drafts below what they are indexed
+/// back to, each time the thread is opened (`Client::older_replies`).
+const OLDER_REPLIES: usize = 50;
+/// How long a search's total stands for its count (`SearchTotals`).
+const SEARCH_TOTAL_FRESH: Duration = Duration::from_secs(2 * 60);
+/// The connections a search uses side by side: the account's own, and spare ones kept
+/// for searches (servers allow ten or more per account; IDLE has one more).
+const SEARCH_CONNECTIONS: usize = 3;
+/// A spare connection unused this long is opened anew: servers end idle ones (after 30
+/// minutes at the least, RFC 3501 5.4).
+const SPARE_IDLE: Duration = Duration::from_secs(10 * 60);
+/// Changes kept in the feed: older positions answer `HistoryExpired`.
+const LOG_KEEP: usize = 5000;
+/// Folders other than the inbox, Sent and Drafts are looked at this often by the feed.
+const SLOW_SYNC: Duration = Duration::from_secs(300);
+/// After sending, Sent is looked at this often, this many times, for the copy a server
+/// files itself (some take a few seconds) before Nimbra files one.
+const SENT_LOOK_EVERY: Duration = Duration::from_secs(1);
+const SENT_LOOKS: usize = 5;
+/// How long a look for changes goes on indexing folders not indexed yet (always one at
+/// least): the rest wait for the next look, so the connection is not held for long.
+const FILL_FOR: Duration = Duration::from_secs(5);
+/// Raw messages kept in memory (for attachments of a thread just opened).
+const RAW_KEPT: usize = 40;
+/// At most this much of them: one with large attachments is fetched again instead.
+const RAW_KEPT_BYTES: usize = 64 * 1024 * 1024;
+/// The store record of the index.
+const INDEX: &str = "imap-index";
+/// The index's format (`State::format`): 1 `Entry::authenticity`, and `Entry::dmarc_domain`
+/// read only from the user's own provider's `Authentication-Results` (`mail::Receiver`);
+/// 2 those read from all of a provider's results (`mail::provider_results`), not only
+/// its topmost, which on iCloud is seldom the one with DMARC's.
+/// An index kept in an older one is not taken up (`keep_rows_in`): its entries were read by
+/// code that believed what a sender wrote, so each folder is indexed afresh.
+const INDEX_FORMAT: u32 = 2;
+/// What a list row needs: flags, date, the header, the start of the text for a snippet,
+/// and the parts' outline, to tell whether files are attached (`has_attachment`).
+const ROW_FETCH: &str =
+    "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.2048> BODYSTRUCTURE)";
+/// A row without its BODYSTRUCTURE, the part of a reply most often described in a way the
+/// IMAP library cannot read (`fetch_readable`): the row then waits to learn its files.
+const ROW_FETCH_PLAIN: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.2048>)";
+/// `ROW_FETCH` and `ROW_FETCH_PLAIN` on Gmail's servers: the message's labels as well.
+const GMAIL_ROW_FETCH: &str =
+    "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.2048> BODYSTRUCTURE X-GM-LABELS)";
+const GMAIL_ROW_FETCH_PLAIN: &str =
+    "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.2048> X-GM-LABELS)";
+/// Most messages indexed before their attachments were looked at (by an older version) that
+/// one look checks, newest first: an index kept then catches up over a few looks.
+const RECOUNT: usize = 500;
+/// How much of a message's text `ROW_FETCH` asks for.
+const ROW_TEXT_BYTES: usize = 2048;
+/// A preview shorter than this, made from text cut at `ROW_TEXT_BYTES`, says little of the
+/// message: a text version that is only links cleans down to almost nothing, and an HTML
+/// one can be all styles that far. It is made again in the background (`preview_due`).
+const SHORT_PREVIEW: usize = 40;
+/// How much of an HTML version a short preview is made again from (`fill_previews`).
+const HTML_PREVIEW_BYTES: usize = 32 * 1024;
+/// What address suggestions need of a message: who it was from and to, and when.
+const PEOPLE_FETCH: &str = "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO CC DATE)])";
+/// Messages a page of `people_page` fetches.
+const PEOPLE_PAGE: usize = 200;
+/// How long one IDLE lasts before it is ended and started again. RFC 2177: servers may
+/// drop a client idle for 30 minutes, and routers forget quiet connections sooner.
+const IDLE_RENEW: Duration = Duration::from_secs(10 * 60);
+/// How long a read on the IDLE connection may wait outside an IDLE (as in `tls.rs`).
+const IDLE_IO: Duration = Duration::from_secs(60);
+/// Waits before connecting again after the IDLE connection failed: the first, the most.
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_MOST: Duration = Duration::from_secs(5 * 60);
+
+/// What a folder is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Role {
+    Inbox,
+    Sent,
+    Drafts,
+    Trash,
+    Junk,
+    Archive,
+    /// Gmail's All Mail (`\All`): every message once, whatever its labels, which Gmail
+    /// says with X-GM-LABELS (`Entry::labels`). Gmail's servers only.
+    All,
+    Label,
+}
+
+impl Role {
+    /// The label id the app knows it by (a user label's id is its folder's).
+    fn system_label(self) -> Option<&'static str> {
+        Some(match self {
+            Role::Inbox => "INBOX",
+            Role::Sent => "SENT",
+            Role::Drafts => "DRAFT",
+            Role::Trash => "TRASH",
+            Role::Junk => "SPAM",
+            Role::Archive => "ARCHIVE",
+            Role::All | Role::Label => return None,
+        })
+    }
+}
+
+/// A folder on the server.
+#[derive(Clone, Debug)]
+struct Folder {
+    /// Its name on the server (modified UTF-7), as commands take it.
+    name: String,
+    role: Role,
+}
+
+impl Folder {
+    fn label(&self) -> String {
+        self.role
+            .system_label()
+            .map_or_else(|| label_id(&self.name), str::to_string)
+    }
+}
+
+/// One message in a folder, as indexed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Entry {
+    /// Message-ID (or one made up from where it is, if it has none).
+    message_id: String,
+    thread: String,
+    from: Person,
+    to: Vec<Person>,
+    /// (Indexes saved before this was kept still load.)
+    #[serde(default)]
+    cc: Vec<Person>,
+    subject: String,
+    timestamp_ms: i64,
+    snippet: String,
+    seen: bool,
+    flagged: bool,
+    /// The sender's domain when the message passed DMARC for it (`mail::dmarc_domain`).
+    /// (Indexes saved before this was kept still load.)
+    #[serde(default)]
+    dmarc_domain: Option<String>,
+    /// Whether the sender is vouched for (`mail::authenticity`). Indexes kept before it was
+    /// read are not taken up (`INDEX_FORMAT`).
+    #[serde(default)]
+    authenticity: crate::mail::Authenticity,
+    /// Whether files are attached (`has_attachment`). `None` for an entry indexed before
+    /// they were looked at, until `recheck_attachments` does.
+    #[serde(default)]
+    has_attachments: Option<bool>,
+    /// On Gmail's servers, the message's labels as the app knows them (INBOX, SENT, DRAFT,
+    /// a label's id), read with X-GM-LABELS: one copy says all of them, so the folders of
+    /// every label need not be looked at. `None` elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    labels: Option<Vec<String>>,
+    /// A preview the start of the text could not make (`preview_due`), to be asked of the
+    /// server (`fill_previews`). Taken off once asked, whatever came back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview_due: Option<PreviewDue>,
+}
+
+/// What `fill_previews` needs of a row it asks the server's preview of.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PreviewDue {
+    /// The message has an HTML version beside its text: link addresses in the server's
+    /// preview are the text version's, not words of the message (`mime::plain_snippet`).
+    alternative: bool,
+    /// Its HTML version, where it has one (`html_part`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    html: Option<HtmlPart>,
+}
+
+/// Where a message's HTML version is, and what it needs to be read.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HtmlPart {
+    /// Its section (`BODY[1.2]`).
+    section: String,
+    /// Its Content-Type and Content-Transfer-Encoding header lines.
+    head: String,
+}
+
+impl Entry {
+    /// `Pass` with a `dmarc_domain`, which is only read when DMARC passed for the sender.
+    fn authenticity(&self) -> crate::mail::Authenticity {
+        if self.dmarc_domain.is_some() {
+            crate::mail::Authenticity::Pass
+        } else {
+            self.authenticity
+        }
+    }
+}
+
+/// What is known of one folder.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Indexed {
+    uid_validity: u32,
+    /// The UID the next message will get: anything at or over it is new.
+    uid_next: u32,
+    /// The oldest UID indexed; everything from it up is. Below it are only the replies an
+    /// old thread found when it was opened (`Client::older_replies`).
+    oldest: u32,
+    /// Indexed back to its first message.
+    complete: bool,
+    messages: BTreeMap<u32, Entry>,
+    /// HIGHESTMODSEQ at the last look, where the server has CONDSTORE: flags changed since
+    /// are all that is asked for. (Defaults: indexes saved before still load.)
+    #[serde(default)]
+    mod_seq: Option<u64>,
+    /// How many messages the folder had at the last look (EXISTS).
+    #[serde(default)]
+    exists: Option<u32>,
+    /// When the feed last compared it with the server, in seconds since 1970: kept, so a
+    /// launch does not look at every folder again at once. (None in an index saved before.)
+    #[serde(default)]
+    synced: Option<u64>,
+}
+
+impl Indexed {
+    /// Indexed back to its first message.
+    fn whole(&self) -> bool {
+        self.complete || self.oldest <= 1
+    }
+
+    /// The date of the oldest message indexed from `oldest` up (replies found below it
+    /// aside): the folder may hold older mail not indexed yet. None when none is.
+    fn edge_ms(&self) -> Option<i64> {
+        self.messages
+            .range(self.oldest..)
+            .map(|(_, entry)| entry.timestamp_ms)
+            .min()
+    }
+
+    /// The UIDs a look at the folder asks about, for their flags and whether they went:
+    /// everything from `oldest` up, and the replies found below it (`older_replies`), which
+    /// would otherwise be taken for gone. Those are at most `UIDS_AT_ONCE` (`cap_below`),
+    /// so the set stays one short command.
+    fn looked_at(&self) -> String {
+        let below: Vec<u32> = self
+            .messages
+            .range(..self.oldest)
+            .map(|(uid, _)| *uid)
+            .collect();
+        if below.is_empty() {
+            format!("{}:*", self.oldest)
+        } else {
+            format!("{},{}:*", uid_set(&below), self.oldest)
+        }
+    }
+
+    /// Keeps at most `most` of the replies found below `oldest`: those of the thread just
+    /// searched (`keep`) last of all, the others' oldest (lowest UID) first. The threads
+    /// whose replies were taken out, other than `keep`, to be searched again when opened.
+    fn cap_below(&mut self, most: usize, keep: &str) -> HashSet<String> {
+        let mut below: Vec<(bool, u32)> = self
+            .messages
+            .range(..self.oldest)
+            .map(|(uid, entry)| (entry.thread == keep, *uid))
+            .collect();
+        below.sort_unstable();
+        let over = below.len().saturating_sub(most);
+        below[..over]
+            .iter()
+            .filter_map(|(_, uid)| self.messages.remove(uid))
+            .map(|entry| entry.thread)
+            .filter(|thread| thread != keep)
+            .collect()
+    }
+
+    /// Whether replies to a thread whose oldest message we have is from `first_ms` may be
+    /// here but not indexed: the folder is not indexed whole, nor back to that date.
+    fn behind(&self, first_ms: i64) -> bool {
+        !self.whole() && self.edge_ms().is_none_or(|edge| first_ms < edge)
+    }
+}
+
+/// Whether opening a thread searches Sent and Drafts for its old replies (`older_replies`):
+/// not on Gmail's servers, whose All Mail has them and is what lists, nor for the
+/// background fill, which indexes Sent as it lists All Mail. `gmail_way` is whether the
+/// account reads Gmail's All Mail (`Client::gmail_way`).
+fn searches_replies(gmail_way: bool, priority: crate::quota::Priority) -> bool {
+    !gmail_way && priority != crate::quota::Priority::Background
+}
+
+/// The searches `older_replies` made, by thread, folder, UIDVALIDITY and the oldest UID
+/// indexed then: one is not made again until the folder's index moves. Memory only.
+#[derive(Debug, Default)]
+struct RepliesSearched {
+    made: HashSet<(String, String, u32, u32)>,
+}
+
+/// The most searches `RepliesSearched` remembers before it starts again.
+const SEARCHES_KEPT: usize = 10_000;
+
+impl RepliesSearched {
+    /// Whether this search was not made yet; it is remembered as made.
+    fn first(&mut self, thread: &str, folder: &str, validity: u32, oldest: u32) -> bool {
+        if self.made.len() >= SEARCHES_KEPT {
+            self.made.clear();
+        }
+        self.made
+            .insert((thread.to_string(), folder.to_string(), validity, oldest))
+    }
+
+    /// Forgets the search made for a thread in a folder (it was cut short), to make it again.
+    fn forget_in(&mut self, thread: &str, folder: &str) {
+        self.made.retain(|(t, f, ..)| !(t == thread && f == folder));
+    }
+
+    /// Forgets the searches made for these threads (their replies were taken out).
+    fn forget(&mut self, threads: &HashSet<String>) {
+        self.made.retain(|(thread, ..)| !threads.contains(thread));
+    }
+}
+
+/// The threads that messages just `found` join with a message not indexed before: those
+/// with messages among `indexed`, when the one found is not another copy of one of them
+/// (Gmail's All Mail beside the inbox, a message in two folders). Their rows count more.
+fn joined<'a>(found: &[(u32, Entry)], indexed: impl Iterator<Item = &'a Entry>) -> HashSet<String> {
+    let wanted: HashSet<&str> = found.iter().map(|(_, e)| e.thread.as_str()).collect();
+    let mut known: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for entry in indexed {
+        if wanted.contains(entry.thread.as_str()) {
+            known
+                .entry(entry.thread.as_str())
+                .or_default()
+                .insert(entry.message_id.as_str());
+        }
+    }
+    found
+        .iter()
+        .filter(|(_, e)| {
+            known
+                .get(e.thread.as_str())
+                .is_some_and(|ids| !ids.contains(e.message_id.as_str()))
+        })
+        .map(|(_, e)| e.thread.clone())
+        .collect()
+}
+
+/// How far back a list may go (`listed`): the newest of the dates the folders shown are
+/// indexed back to (`Indexed::edge_ms`), each `(whole, edge)`, among those not indexed
+/// whole; one with nothing indexed holds every row back. A row older than it may lack
+/// messages (your replies in Sent) or sort among rows not indexed yet. None when every
+/// folder is whole.
+fn horizon(edges: &[(bool, Option<i64>)]) -> Option<i64> {
+    edges
+        .iter()
+        .filter(|(whole, _)| !whole)
+        .map(|(_, edge)| edge.unwrap_or(i64::MAX))
+        .max()
+}
+
+/// The rows no older than the `horizon` of the folders' `edges`. A row at the horizon's
+/// very time stays: a message found later at that time, sorting above a page's cursor, is
+/// told by the feed (`extend_folder`), and holding such rows back would index a folder
+/// of messages of one date (an import) whole before its first page.
+fn settled(rows: Vec<Summary>, edges: &[(bool, Option<i64>)]) -> Vec<Summary> {
+    let Some(horizon) = horizon(edges) else {
+        return rows;
+    };
+    rows.into_iter()
+        .filter(|row| row.timestamp_ms >= horizon)
+        .collect()
+}
+
+/// Whether a pass of `listed` moved anything, for the rows to be made again: a folder
+/// indexed further back (`extended`), or one's edge or wholeness changed, as when the
+/// last look finds it has no more (`extend_folder` says false then, though the horizon
+/// moved). Nothing moved means every folder extended is whole, so `listed` never spins.
+fn progressed(
+    extended: bool,
+    before: &[(bool, Option<i64>)],
+    after: &[(bool, Option<i64>)],
+) -> bool {
+    extended || before != after
+}
+
+/// The folders (by place in `edges`) `listed` extends in one pass, for rows down to
+/// `target`, the time of the row a page needs last were every folder indexed that far
+/// (none when fewer rows are indexed at all): every one not indexed whole that is not
+/// back to it yet. Never none while the horizon holds back a row the page needs.
+fn to_extend(edges: &[(bool, Option<i64>)], target: Option<i64>) -> Vec<usize> {
+    edges
+        .iter()
+        .enumerate()
+        .filter(|(_, (whole, edge))| {
+            !whole && target.is_none_or(|target| edge.unwrap_or(i64::MAX) > target)
+        })
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// The index and the change feed, kept in the account's store.
+#[derive(Serialize, Deserialize)]
+struct State {
+    /// The format it was kept in (`INDEX_FORMAT`); 0 for indexes kept before it was.
+    #[serde(default)]
+    format: u32,
+    /// By folder name.
+    folders: HashMap<String, Indexed>,
+    /// The feed's position.
+    seq: u64,
+    /// Changes: position, thread, and whether it was an unread message arriving (`Arrival`).
+    log: VecDeque<(u64, String, Arrival)>,
+    /// Where a thread's messages were before Trash or Spam, to put them back: kept by
+    /// thread before `kept_from` was, and still read for a thread trashed then.
+    origins: HashMap<String, Vec<String>>,
+    /// Where each message of a thread was before Trash or Spam (its folders' labels, by
+    /// Message-ID), to put each back where it was. (None in an index saved before.)
+    #[serde(default)]
+    kept_from: HashMap<String, BTreeMap<String, Vec<String>>>,
+    /// The server was seen to move a message it was asked to copy: it keeps each message
+    /// in one folder (`Client::folders_only`).
+    #[serde(default)]
+    one_folder: bool,
+    /// What the server said it can do, before and after signing in (`Known`), for the
+    /// next launch's connections not to ask again.
+    #[serde(default)]
+    known: Option<Known>,
+}
+
+/// What an IMAP server said it can do (its CAPABILITY), upper case: `before` signing in
+/// and `after`. Each one asked costs a round trip, so a connection opened again takes them
+/// from here. The IDLE connection always asks after signing in, and keeps what it hears
+/// (`Watch::keep_known`), so a server's change is taken up by the next connection; and a
+/// sign-in that fails forgets them, so the next one asks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Known {
+    before: Vec<String>,
+    after: Vec<String>,
+}
+
+/// Whether `abilities` (upper case, as `Known` keeps them) has `wanted`.
+fn can(abilities: &[String], wanted: &str) -> bool {
+    abilities.iter().any(|a| a.eq_ignore_ascii_case(wanted))
+}
+
+/// The capabilities as `Known` keeps them.
+fn ability_names(capabilities: &::imap::types::Capabilities) -> Vec<String> {
+    use imap_proto::types::Capability;
+    capabilities
+        .iter()
+        .map(|c| match c {
+            Capability::Imap4rev1 => "IMAP4REV1".to_string(),
+            Capability::Auth(mechanism) => format!("AUTH={}", mechanism.to_ascii_uppercase()),
+            Capability::Atom(atom) => atom.to_ascii_uppercase(),
+        })
+        .collect()
+}
+
+/// The capabilities a greeting says, as many servers do (`* OK [CAPABILITY …] ready`),
+/// so they need not be asked. None when it says none (Gmail's).
+fn greeting_abilities(greeting: &[u8]) -> Option<Vec<String>> {
+    let text = String::from_utf8_lossy(greeting);
+    let upper = text.to_ascii_uppercase();
+    let start = upper.find("[CAPABILITY ")? + "[CAPABILITY ".len();
+    let end = start + upper[start..].find(']')?;
+    let names: Vec<String> = upper[start..end]
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            format: INDEX_FORMAT,
+            folders: HashMap::new(),
+            seq: 0,
+            log: VecDeque::new(),
+            origins: HashMap::new(),
+            kept_from: HashMap::new(),
+            one_folder: false,
+            known: None,
+        }
+    }
+}
+
+impl State {
+    /// The index kept in the store, as this version takes it up: one in an older format
+    /// (`INDEX_FORMAT`) starts afresh, keeping only where trashed threads came from. Its
+    /// feed moves past every point it gave with an empty log, so a sync point from before
+    /// is expired (`HistoryExpired`) and each mailbox is listed afresh, rather than every
+    /// message indexed again counting as a change.
+    fn taken_up(saved: State) -> State {
+        if saved.format == INDEX_FORMAT {
+            return saved;
+        }
+        State {
+            seq: saved.seq + 1,
+            origins: saved.origins,
+            kept_from: saved.kept_from,
+            one_folder: saved.one_folder,
+            ..State::default()
+        }
+    }
+
+    fn note(&mut self, thread: &str, arrival: Arrival) {
+        self.seq += 1;
+        self.log.push_back((self.seq, thread.to_string(), arrival));
+        while self.log.len() > LOG_KEEP {
+            self.log.pop_front();
+        }
+    }
+
+    /// The oldest position the feed can answer from.
+    fn floor(&self) -> u64 {
+        self.log.front().map_or(self.seq, |(seq, _, _)| seq - 1)
+    }
+}
+
+/// What the server can do, as it said after sign-in.
+#[derive(Clone, Copy, Default)]
+struct Abilities {
+    uid_move: bool,
+    uidplus: bool,
+    /// CONDSTORE (or QRESYNC, which includes it): mod-sequences, CHANGEDSINCE.
+    condstore: bool,
+    /// QRESYNC (RFC 7162), turned on: a look at a folder learns what went (VANISHED) in
+    /// the same round trip as the flags that changed.
+    qresync: bool,
+    /// PREVIEW (RFC 8970): the server makes a message's preview from all of it.
+    preview: bool,
+}
+
+/// What SELECT said of a folder, as the feed compares it with what is known.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    next: u32,
+    exists: u32,
+    /// HIGHESTMODSEQ; none without CONDSTORE (or a folder the server keeps none for).
+    mod_seq: Option<u64>,
+}
+
+/// Nothing moved since the last look: no flag changed (every change raises HIGHESTMODSEQ),
+/// nothing came (UIDNEXT), and so nothing went either, as the count is the same (with
+/// nothing new, the count can only fall by messages going). Only with CONDSTORE: without
+/// it a flag change shows in nothing SELECT says.
+/// Looks at the parts of up to `RECOUNT` of the newest messages indexed before their
+/// attachments were looked at, from their BODYSTRUCTURE alone (a few hundred bytes each). A
+/// thread with files goes into the feed, for its row to show them.
+fn recheck_attachments(
+    client: &Client,
+    connection: &mut Connection,
+    folder: &str,
+    known: &mut Indexed,
+    touched: &mut Vec<(String, bool)>,
+) -> Result<()> {
+    let uids: Vec<u32> = known
+        .messages
+        .iter()
+        .rev()
+        .filter(|(_, entry)| entry.has_attachments.is_none())
+        .map(|(uid, _)| *uid)
+        .take(RECOUNT)
+        .collect();
+    client.fetch_readable(
+        connection,
+        folder,
+        &uids,
+        "(UID BODYSTRUCTURE)",
+        None,
+        &mut |_, fetched| {
+            for fetch in fetched.iter() {
+                let (Some(uid), Some(structure)) = (fetch.uid, fetch.bodystructure()) else {
+                    continue;
+                };
+                if let Some(entry) = known.messages.get_mut(&uid) {
+                    let has = has_attachment(structure);
+                    entry.has_attachments = Some(has);
+                    if has {
+                        touched.push((entry.thread.clone(), false));
+                    }
+                }
+            }
+        },
+    )?;
+    // One whose parts could not be read (or that went meanwhile) is not asked again on
+    // every look: it shows no files.
+    for uid in uids {
+        if let Some(entry) = known.messages.get_mut(&uid)
+            && entry.has_attachments.is_none()
+        {
+            entry.has_attachments = Some(false);
+        }
+    }
+    Ok(())
+}
+
+/// Whether files are attached to a message, from its BODYSTRUCTURE, by the rule a message
+/// being read lists them with (`mime::is_attachment`): a part that is not multipart and
+/// has a file name, unless it is inline with a Content-ID, or has one inside a
+/// multipart/related (an image in the body). An attached message is a file; what is
+/// inside it is not looked at.
+fn has_attachment(structure: &imap_proto::BodyStructure) -> bool {
+    any_attached(structure, false)
+}
+
+/// `has_attachment` for one part, `related` when it sits in a multipart/related: there
+/// a part with a Content-ID is what the HTML shows (Outlook's `image001.png`, often with
+/// no disposition at all), as the reader finds through its `cid:` links.
+fn any_attached(structure: &imap_proto::BodyStructure, related: bool) -> bool {
+    use imap_proto::BodyStructure as Part;
+    match structure {
+        Part::Multipart { common, bodies, .. } => {
+            let related = common.ty.subtype.eq_ignore_ascii_case("related");
+            bodies.iter().any(|body| any_attached(body, related))
+        }
+        Part::Basic { common, other, .. } | Part::Text { common, other, .. } => {
+            is_attached(common, other) && !(related && other.id.is_some())
+        }
+        Part::Message { common, other, .. } => is_attached(common, other),
+    }
+}
+
+/// One part's side of `has_attachment`. Names may be split or encoded (RFC 2231:
+/// `filename*`, `filename*0*`), as servers pass them on.
+fn is_attached(
+    common: &imap_proto::BodyContentCommon,
+    part: &imap_proto::BodyContentSinglePart,
+) -> bool {
+    fn named(params: &imap_proto::BodyParams, key: &str) -> bool {
+        params.iter().flatten().any(|(name, value)| {
+            let name = name.to_ascii_lowercase();
+            (name == key
+                || name
+                    .strip_prefix(key)
+                    .is_some_and(|rest| rest.starts_with('*')))
+                && !value.trim().is_empty()
+        })
+    }
+    let disposition = common.disposition.as_ref();
+    let has_name = disposition.is_some_and(|d| named(&d.params, "filename"))
+        || named(&common.ty.params, "name");
+    let inline = disposition.is_some_and(|d| d.ty.eq_ignore_ascii_case("inline"));
+    has_name && !(inline && part.id.is_some())
+}
+
+/// Whether to make a row's preview again (`PreviewDue`): the one made from the start of
+/// the text is short (`SHORT_PREVIEW`) though the text went on past it, and the server can
+/// make one (`Abilities::preview`) or the message has an HTML version. A row fetched
+/// without its BODYSTRUCTURE is not known to have one.
+fn preview_due(
+    server_can: bool,
+    snippet: &str,
+    text: Option<&[u8]>,
+    structure: Option<&imap_proto::BodyStructure>,
+) -> Option<PreviewDue> {
+    if snippet.chars().count() >= SHORT_PREVIEW
+        || text.is_none_or(|text| text.len() < ROW_TEXT_BYTES)
+    {
+        return None;
+    }
+    let html = structure.and_then(|s| html_part(s, ""));
+    (server_can || html.is_some()).then(|| PreviewDue {
+        alternative: structure.is_some_and(has_alternative),
+        html,
+    })
+}
+
+/// The first HTML version of the text in a message's BODYSTRUCTURE, `at` the section of
+/// `structure`: not a file, nor inside an attached message.
+fn html_part(structure: &imap_proto::BodyStructure, at: &str) -> Option<HtmlPart> {
+    use imap_proto::{BodyStructure as Part, ContentEncoding};
+    match structure {
+        Part::Multipart { bodies, .. } => bodies.iter().zip(1..).find_map(|(body, n)| {
+            let section = if at.is_empty() {
+                format!("{n}")
+            } else {
+                format!("{at}.{n}")
+            };
+            html_part(body, &section)
+        }),
+        Part::Text { common, other, .. }
+            if common.ty.subtype.eq_ignore_ascii_case("html") && !is_attached(common, other) =>
+        {
+            // Only a name's characters, to go in a header line; none says US-ASCII, which
+            // UTF-8 reads too.
+            let charset: String = common
+                .ty
+                .params
+                .iter()
+                .flatten()
+                .find(|(name, _)| name.eq_ignore_ascii_case("charset"))
+                .map_or("utf-8", |(_, value)| value)
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || "-_.:".contains(*c))
+                .collect();
+            let encoding = match &other.transfer_encoding {
+                ContentEncoding::Base64 => "base64",
+                ContentEncoding::QuotedPrintable => "quoted-printable",
+                _ => "8bit",
+            };
+            Some(HtmlPart {
+                // A message of one part: its body is part 1.
+                section: if at.is_empty() { "1".into() } else { at.into() },
+                head: format!(
+                    "Content-Type: text/html; charset=\"{charset}\"\r\n\
+                     Content-Transfer-Encoding: {encoding}\r\n"
+                ),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `BODY[1.2]`'s section, as the reply names it.
+fn section_path(section: &str) -> imap_proto::SectionPath {
+    imap_proto::SectionPath::Part(
+        section.split('.').filter_map(|n| n.parse().ok()).collect(),
+        None,
+    )
+}
+
+/// The previews in a reply to `UID FETCH … (UID PREVIEW)`, by UID.
+fn previews(reply: &[u8]) -> Vec<(u32, String)> {
+    use imap_proto::{AttributeValue, Response};
+    let mut found = Vec::new();
+    let mut rest = reply;
+    while let Ok((next, response)) = imap_proto::parser::parse_response(rest) {
+        rest = next;
+        let Response::Fetch(_, attributes) = response else {
+            continue;
+        };
+        let uid = attributes.iter().find_map(|a| match a {
+            AttributeValue::Uid(uid) => Some(*uid),
+            _ => None,
+        });
+        let text = attributes.iter().find_map(|a| match a {
+            AttributeValue::Preview(Some(text)) => Some(String::from_utf8_lossy(text)),
+            _ => None,
+        });
+        if let (Some(uid), Some(text)) = (uid, text) {
+            found.push((uid, text.into_owned()));
+        }
+    }
+    found
+}
+
+/// Whether a message has versions of its text side by side (multipart/alternative).
+fn has_alternative(structure: &imap_proto::BodyStructure) -> bool {
+    match structure {
+        imap_proto::BodyStructure::Multipart { common, bodies, .. } => {
+            common.ty.subtype.eq_ignore_ascii_case("alternative")
+                || bodies.iter().any(has_alternative)
+        }
+        _ => false,
+    }
+}
+
+fn unchanged(known: &Indexed, now: Seen) -> bool {
+    known.mod_seq.is_some()
+        && known.mod_seq == now.mod_seq
+        && known.uid_next == now.next
+        && known.exists == Some(now.exists)
+}
+
+/// Seconds since 1970, as a folder's last look is kept (0 on a clock set before it).
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// What a look for changes knows of one folder, to say whether to open it (`wanted`).
+#[derive(Clone, Copy, Debug)]
+struct Look {
+    role: Role,
+    /// It was indexed before.
+    indexed: bool,
+    /// It was last looked at `SLOW_SYNC` ago or more (`looked_long_ago`).
+    due: bool,
+    /// Every indexed folder is wanted (a reload).
+    everything: bool,
+    /// The IDLE connection is listening to the inbox.
+    listening: bool,
+    /// It has announced nothing since the inbox was last looked at.
+    quiet: bool,
+}
+
+impl Look {
+    /// The inbox, Sent and Drafts are looked at every time, other folders when due. While
+    /// the IDLE connection listens, the inbox only when it announced a change, and Sent
+    /// and Drafts only when due: what changes there comes from this app mostly, and the
+    /// rest within `SLOW_SYNC`. Each SELECT is a round trip, slow on a slow link.
+    fn wanted(&self) -> bool {
+        if !self.indexed {
+            return matches!(self.role, Role::Inbox | Role::Sent | Role::Drafts);
+        }
+        if self.everything || self.due {
+            return true;
+        }
+        match self.role {
+            Role::Inbox => !(self.listening && self.quiet),
+            Role::Sent | Role::Drafts => !self.listening,
+            _ => false,
+        }
+    }
+}
+
+/// What a change in the feed is to notifications: an unread message arriving in the inbox,
+/// or in one of the user's own folders (`Changes::new_unread_elsewhere`), or neither. Kept
+/// as the index was before, `true` and `false`, so an index saved then is read as it is;
+/// filed mail is kept as "elsewhere".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Arrival {
+    No,
+    Inbox,
+    Elsewhere,
+}
+
+impl Serialize for Arrival {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Arrival::No => serializer.serialize_bool(false),
+            Arrival::Inbox => serializer.serialize_bool(true),
+            Arrival::Elsewhere => serializer.serialize_str("elsewhere"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Arrival {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            Flag(bool),
+            Word(String),
+        }
+        Ok(match Saved::deserialize(deserializer)? {
+            Saved::Flag(true) => Arrival::Inbox,
+            Saved::Word(word) if word == "elsewhere" => Arrival::Elsewhere,
+            _ => Arrival::No,
+        })
+    }
+}
+
+/// On Gmail's servers, whether a message is in the inbox too (its X-GM-LABELS): it is new
+/// there, not filed away.
+fn in_gmail_inbox(entry: &Entry) -> bool {
+    entry
+        .labels
+        .as_ref()
+        .is_some_and(|labels| labels.iter().any(|l| l == "INBOX"))
+}
+
+/// A folder last looked at then (seconds since 1970) is due another look by now: never
+/// looked at, `SLOW_SYNC` gone by, or a clock that went back.
+fn looked_long_ago(synced: Option<u64>, now: u64) -> bool {
+    synced.is_none_or(|at| at > now || now - at >= SLOW_SYNC.as_secs())
+}
+
+/// Whether a row on Gmail's servers is Done: in no inbox, and with a message that is not
+/// only the account's own (Sent, Drafts), as Gmail's `-in:inbox -in:sent -in:drafts`.
+fn gmail_done(row: &Summary) -> bool {
+    !row.labels.iter().any(|l| l == "INBOX")
+        && row
+            .message_labels
+            .iter()
+            .any(|labels| !labels.iter().any(|l| l == "SENT" || l == "DRAFT"))
+}
+
+/// All but Trash and Junk, up to a limit (`MAX_LABEL_FOLDERS` besides the special ones),
+/// so an account with hundreds of folders is not looked at in every one.
+fn capped(folders: &[Folder]) -> Vec<Folder> {
+    let mut kept: Vec<Folder> = folders
+        .iter()
+        .filter(|f| !matches!(f.role, Role::Trash | Role::Junk))
+        .cloned()
+        .collect();
+    kept.truncate(MAX_LABEL_FOLDERS + 6);
+    kept
+}
+
+/// The folders `shown`, then Sent and Drafts (from `all`), where a thread's replies are.
+fn first_folders(shown: &[Folder], all: &[Folder]) -> Vec<Folder> {
+    let mut first: Vec<Folder> = shown.to_vec();
+    for folder in all {
+        let wanted = matches!(folder.role, Role::Sent | Role::Drafts);
+        if wanted && !first.iter().any(|f| f.name == folder.name) {
+            first.push(folder.clone());
+        }
+    }
+    first
+}
+
+/// Whether messages may have gone since the last look: there are fewer than there were
+/// plus those that came. (Fewer is certain; more or the same cannot hide one.) Not known
+/// how many there were (an index saved before this was kept): they may have.
+fn may_have_gone(before: Option<u32>, came: usize, now: u32) -> bool {
+    before.is_none_or(|before| u64::from(now) < u64::from(before) + came as u64)
+}
+
+/// Whether something the server says during IDLE is a change to the mailbox: a message
+/// came (EXISTS), went (EXPUNGE, VANISHED) or had its flags changed (FETCH).
+fn announces_change(response: &::imap::types::UnsolicitedResponse) -> bool {
+    use ::imap::types::UnsolicitedResponse as U;
+    matches!(
+        response,
+        U::Exists(_) | U::Expunge(_) | U::Fetch { .. } | U::Vanished { .. }
+    )
+}
+
+/// The wait before the next try, after one of `retry` failed: twice as long, to a limit.
+fn next_retry(retry: Duration) -> Duration {
+    (retry * 2).clamp(RETRY_FIRST, RETRY_MOST)
+}
+
+struct Connection {
+    session: Session,
+    abilities: Abilities,
+    /// The folder selected, so the same one is not selected again.
+    selected: Option<String>,
+    /// The UIDVALIDITY its SELECT said.
+    validity: u32,
+    /// The server refused `CHARSET UTF-8` in a search: later searches go without it.
+    no_charset: bool,
+    /// Its socket, to give a NOOP a short limit (`alive`).
+    socket: Option<std::net::TcpStream>,
+    /// When it was last used.
+    used: Instant,
+}
+
+impl Connection {
+    /// Whether it still answers: one unused for `PROBE_AFTER` is asked a NOOP, given
+    /// `PROBE_WAIT`. A dropped connection then fails in seconds, not `tls::IO_TIMEOUT`.
+    fn alive(&mut self) -> bool {
+        if self.used.elapsed() < PROBE_AFTER {
+            return true;
+        }
+        let Some(socket) = &self.socket else {
+            return true;
+        };
+        if socket.set_read_timeout(Some(PROBE_WAIT)).is_err() {
+            return false;
+        }
+        let answered = self.session.noop().is_ok();
+        let restored = socket
+            .set_read_timeout(Some(crate::tls::IO_TIMEOUT))
+            .is_ok();
+        self.used = Instant::now();
+        answered && restored
+    }
+}
+
+/// How an account signs in to its servers.
+#[derive(Clone)]
+pub enum Credential {
+    /// Its password (or app password), from the keychain.
+    Password(String),
+    /// A Microsoft sign-in, which hands out access tokens for XOAUTH2.
+    Microsoft(Arc<crate::microsoft::Tokens>),
+}
+
+impl Credential {
+    /// What to send for one sign-in. For a Microsoft account this may renew the access
+    /// token, and is `SignedOut` when Microsoft has ended the sign-in.
+    fn secret(&self) -> Result<Secret> {
+        match self {
+            Credential::Password(password) => Ok(Secret::Password(password.clone())),
+            Credential::Microsoft(tokens) => Ok(Secret::Bearer(tokens.access_token()?)),
+        }
+    }
+
+    /// A server refused `secret`. A token is dropped, so the next sign-in has a new one,
+    /// and true is returned: that one is worth a try. A password is not tried again.
+    fn refused(&self, secret: &Secret) -> bool {
+        match (self, secret) {
+            (Credential::Microsoft(tokens), Secret::Bearer(token)) => {
+                tokens.forget_access(token);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A new access token was refused as well. Microsoft's sign-in itself works (it just gave
+/// that token), so signing out and in again would not help.
+fn token_refused(which: &str) -> anyhow::Error {
+    anyhow!(
+        "Microsoft signed Nimbra in, but its {which} server did not let it in. The account may have {which} turned off."
+    )
+}
+
+pub struct Client {
+    account: String,
+    email: String,
+    servers: Servers,
+    credential: Credential,
+    connection: Mutex<Option<Connection>>,
+    /// A second connection, for reading a message while the first is busy (`with_free`).
+    reader: Mutex<Option<Connection>>,
+    /// The connection for work in the background (`quota::background`: the fill of older
+    /// mail), so it never holds up a page someone is waiting for.
+    background: Mutex<Option<Connection>>,
+    /// One lock per folder, held while its index is brought up to date or extended: two
+    /// connections never index the same folder at once (one would undo the other's work).
+    folder_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Spare connections a search keeps, to search folders side by side, and when each
+    /// was last used.
+    spares: Mutex<Vec<(Connection, Instant)>>,
+    /// The last few searches' totals, for their counts without asking the server again.
+    search_totals: Mutex<SearchTotals>,
+    /// The folders, found once per connection.
+    folders: Mutex<Option<Vec<Folder>>>,
+    /// How the server writes a folder inside another, as the folders were last listed.
+    hierarchy: Mutex<Hierarchy>,
+    state: Mutex<State>,
+    store: Mutex<Option<Arc<Store>>>,
+    raw: Mutex<VecDeque<(String, Arc<Vec<u8>>)>>,
+    writes: AtomicU64,
+    /// Shared with the IDLE thread.
+    watch: Arc<Watch>,
+    /// The changes the IDLE connection had announced when the inbox was last looked at
+    /// (`Watch::heard`): while it listens and has announced none since, the inbox is as
+    /// it was, and a look for changes need not open it.
+    inbox_heard: Mutex<Option<u64>>,
+    /// The user's own folders are looked at each time for new mail too, not only every
+    /// `SLOW_SYNC` (`Provider::watch_elsewhere`): mail filed there notifies.
+    elsewhere: std::sync::atomic::AtomicBool,
+    /// When each label was last counted (`Provider::count_clock`).
+    clock: crate::listing::CountClock,
+    /// The log already said Gmail's All Mail is not shown in IMAP (`unread_elsewhere`).
+    no_all_mail_said: std::sync::atomic::AtomicBool,
+    /// The last count of Gmail's unread outside the inbox without All Mail
+    /// (`gmail_elsewhere_by_folder`), which is not counted again until due.
+    elsewhere_kept: Mutex<ElsewhereKept>,
+    /// The searches for old threads' replies made (`older_replies`).
+    replies_searched: Mutex<RepliesSearched>,
+}
+
+/// A count of the unread outside the inbox, kept so that the next ones return it until it
+/// is due again: never counted on this connection, the change feed moved since (`seq`, the
+/// index's change log), or older than `listing::COUNT_EVERY`.
+#[derive(Debug, Default)]
+struct ElsewhereKept {
+    /// When it was counted, the change log's point then, and the count.
+    last: Option<(Instant, u64, u32)>,
+}
+
+impl ElsewhereKept {
+    /// The kept count, while it is not due at `now`, with the change log at `seq`.
+    fn fresh(&self, now: Instant, seq: u64, every: Duration) -> Option<u32> {
+        let (at, at_seq, unread) = self.last?;
+        (seq == at_seq && now.saturating_duration_since(at) < every).then_some(unread)
+    }
+
+    fn keep(&mut self, at: Instant, seq: u64, unread: u32) {
+        self.last = Some((at, seq, unread));
+    }
+}
+
+/// How many messages the last few searches found in all the folders they looked in
+/// (every UID SEARCH match, before the newest `SEARCH_MATCHES` a folder were taken), by
+/// their criteria, and when. `search_count` answers with a total while it is fresh, so a
+/// count asked for right after its search sends no command. Several are kept so an
+/// older search that ends after a newer one does not push the newer one's total out.
+#[derive(Debug, Default)]
+struct SearchTotals {
+    /// Oldest first, one for each criteria, at most `SEARCH_TOTALS_KEPT`.
+    kept: VecDeque<SearchTotal>,
+}
+
+#[derive(Debug)]
+struct SearchTotal {
+    criteria: String,
+    matches: usize,
+    at: Instant,
+}
+
+/// How many searches' totals `SearchTotals` keeps.
+const SEARCH_TOTALS_KEPT: usize = 4;
+
+impl SearchTotals {
+    /// Keeps a search's total, found at `now`: it replaces one kept for the same
+    /// criteria, and the oldest goes when there are more than `SEARCH_TOTALS_KEPT`.
+    fn keep(&mut self, criteria: String, matches: usize, now: Instant) {
+        self.kept.retain(|total| total.criteria != criteria);
+        self.kept.push_back(SearchTotal {
+            criteria,
+            matches,
+            at: now,
+        });
+        while self.kept.len() > SEARCH_TOTALS_KEPT {
+            self.kept.pop_front();
+        }
+    }
+
+    /// The total kept for these criteria, when it is not older than
+    /// `SEARCH_TOTAL_FRESH` at `now`.
+    fn total(&self, criteria: &str, now: Instant) -> Option<usize> {
+        let total = self.kept.iter().find(|total| total.criteria == criteria)?;
+        let fresh = now.saturating_duration_since(total.at) <= SEARCH_TOTAL_FRESH;
+        fresh.then_some(total.matches)
+    }
+}
+
+/// What the IDLE thread and the client share. The thread holds this, never the client, so
+/// the client can go; when it does, it stops the thread.
+#[derive(Default)]
+struct Watch {
+    state: Mutex<Watching>,
+    /// Signalled when a change is announced, and when the thread stops or gives up.
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct Watching {
+    /// Whether the server can IDLE, as the main connection found (none before sign-in).
+    can_idle: Option<bool>,
+    started: bool,
+    /// The thread gave up for good (the server cannot IDLE, or refused the password).
+    off: bool,
+    /// The client is gone.
+    stop: bool,
+    /// Changes the server announced, and how many of them a wait has returned for.
+    announced: u64,
+    seen: u64,
+    /// The IDLE connection has the inbox open and is listening: a change there is
+    /// announced (`heard`).
+    listening: bool,
+    /// The IDLE connection's socket, to cut it short when the client goes.
+    socket: Option<TcpStream>,
+    /// What the server can do, as last heard (`Known`): shared with the IDLE thread,
+    /// which asks each time it signs in.
+    known: Option<Known>,
+}
+
+impl Watch {
+    fn announce(&self) {
+        self.state.lock().unwrap().announced += 1;
+        self.wake.notify_all();
+    }
+
+    fn stopped(&self) -> bool {
+        self.state.lock().unwrap().stop
+    }
+
+    /// The changes announced so far, while the IDLE connection is listening; `None` while
+    /// it is not, when a change in the inbox may go untold.
+    fn heard(&self) -> Option<u64> {
+        let state = self.state.lock().unwrap();
+        (state.listening && !state.off && !state.stop).then_some(state.announced)
+    }
+
+    fn listening(&self, listening: bool) {
+        self.state.lock().unwrap().listening = listening;
+    }
+
+    fn known(&self) -> Option<Known> {
+        self.state.lock().unwrap().known.clone()
+    }
+
+    /// Keeps what the server can do (none: forgets it, so the next sign-in asks).
+    fn keep_known(&self, known: Option<Known>) {
+        self.state.lock().unwrap().known = known;
+    }
+
+    fn give_up(&self) {
+        self.state.lock().unwrap().off = true;
+        self.wake.notify_all();
+    }
+
+    /// Ends the thread: a read it is blocked in returns at once, as the socket is shut.
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.stop = true;
+        if let Some(socket) = state.socket.take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        drop(state);
+        self.wake.notify_all();
+    }
+
+    /// Waits for `wait`, or less if stopped meanwhile. False when stopped.
+    fn pause(&self, wait: Duration) -> bool {
+        let state = self.state.lock().unwrap();
+        let (state, _) = self
+            .wake
+            .wait_timeout_while(state, wait, |s| !s.stop)
+            .unwrap();
+        !state.stop
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.watch.stop();
+    }
+}
+
+impl Client {
+    pub fn new(account: String, email: String, servers: Servers, credential: Credential) -> Self {
+        Client {
+            account,
+            email,
+            servers,
+            credential,
+            connection: Mutex::new(None),
+            reader: Mutex::new(None),
+            background: Mutex::new(None),
+            folder_locks: Mutex::default(),
+            spares: Mutex::new(Vec::new()),
+            search_totals: Mutex::default(),
+            folders: Mutex::new(None),
+            hierarchy: Mutex::new(Hierarchy::default()),
+            state: Mutex::new(State::default()),
+            store: Mutex::new(None),
+            raw: Mutex::new(VecDeque::new()),
+            writes: AtomicU64::new(0),
+            watch: Arc::default(),
+            inbox_heard: Mutex::new(None),
+            elsewhere: std::sync::atomic::AtomicBool::new(false),
+            clock: crate::listing::CountClock::default(),
+            no_all_mail_said: std::sync::atomic::AtomicBool::new(false),
+            elsewhere_kept: Mutex::default(),
+            replies_searched: Mutex::default(),
+        }
+    }
+
+    // ---------------------------------------------------------------- connection
+
+    /// Runs `work` on the connection, opening it first if there is none. A connection that
+    /// broke is opened again once, for work that can safely be done twice (`again`).
+    /// Work in the background (`quota::background`) has a connection of its own.
+    fn with<R>(&self, again: bool, work: impl FnMut(&mut Connection) -> Result<R>) -> Result<R> {
+        if crate::quota::current() == crate::quota::Priority::Background {
+            return self.run_on(&mut self.background.lock().unwrap(), again, work);
+        }
+        self.run_on(&mut self.connection.lock().unwrap(), again, work)
+    }
+
+    /// The lock of one folder's index (`folder_locks`).
+    fn folder_lock(&self, folder: &str) -> Arc<Mutex<()>> {
+        self.folder_locks
+            .lock()
+            .unwrap()
+            .entry(folder.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// `with`, for reading what someone is waiting for: while the connection is busy (a
+    /// look at every folder can take seconds), on the reader connection instead.
+    ///
+    /// Work in the background (fetching threads ahead of the reader) goes to the
+    /// background connection, as in `with`: never in the way of what someone is waiting
+    /// for.
+    fn with_free<R>(&self, work: impl FnMut(&mut Connection) -> Result<R>) -> Result<R> {
+        if crate::quota::current() == crate::quota::Priority::Background {
+            return self.run_on(&mut self.background.lock().unwrap(), true, work);
+        }
+        match self.connection.try_lock() {
+            Ok(mut slot) => self.run_on(&mut slot, true, work),
+            Err(_) => self.run_on(&mut self.reader.lock().unwrap(), true, work),
+        }
+    }
+
+    /// `with` on this connection slot.
+    fn run_on<R>(
+        &self,
+        slot: &mut Option<Connection>,
+        again: bool,
+        mut work: impl FnMut(&mut Connection) -> Result<R>,
+    ) -> Result<R> {
+        for attempt in 0..2 {
+            if slot.as_mut().is_some_and(|connection| !connection.alive()) {
+                eprintln!(
+                    "nimbra: a quiet connection to the mail server was gone; opening another"
+                );
+                *slot = None;
+                *self.folders.lock().unwrap() = None;
+            }
+            if slot.is_none() {
+                *slot = Some(self.open()?);
+            }
+            let connection = slot.as_mut().expect("opened above");
+            let result = work(connection);
+            connection.used = Instant::now();
+            match result {
+                Ok(value) => return Ok(value),
+                Err(error) if broken(&error) && self.servers.is_gmail() && limited(&error) => {
+                    *slot = None;
+                    *self.folders.lock().unwrap() = None;
+                    return Err(error.context(RateLimited));
+                }
+                Err(error) if broken(&error) => {
+                    *slot = None;
+                    *self.folders.lock().unwrap() = None;
+                    if attempt == 0 && again {
+                        continue;
+                    }
+                    // A BYE that comes back is the server's doing, not the network's. The
+                    // imap crate reports a reply it cannot read as one too: that is ours.
+                    let host = &self.servers.imap.host;
+                    return Err(if unreachable(&error) {
+                        error.context(Offline)
+                    } else if error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<::imap::Error>()
+                            .is_some_and(unreadable)
+                    }) {
+                        error.context(format!("Nimbra could not read a reply from {host}"))
+                    } else {
+                        error.context(format!("{host} ended the connection"))
+                    });
+                }
+                // Gmail's limits (too much at once, too many connections, the day's
+                // bandwidth): it is busy, and is tried again later, not now.
+                Err(error) if self.servers.is_gmail() && limited(&error) => {
+                    return Err(error.context(RateLimited));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("the loop returns")
+    }
+
+    /// Whose `Authentication-Results` this account's mail is judged by: its IMAP host's.
+    fn receiver(&self) -> crate::mail::Receiver {
+        crate::mail::Receiver::Imap(self.servers.imap.host.clone())
+    }
+
+    /// Connects, secures and signs in. A refused token is renewed and tried once more, on a
+    /// new connection.
+    fn open(&self) -> Result<Connection> {
+        let known = self.watch.known();
+        let attempt = |secret: &Secret| {
+            let servers = self.servers.clone();
+            let secret = secret.clone();
+            let account = self.account.clone();
+            let before = known.as_ref().map(|k| k.before.clone());
+            hedged(HEDGE_AFTER, move || {
+                let stream = secure_stream(&servers)?;
+                let socket = stream.sock.try_clone().ok();
+                let (session, before) =
+                    sign_in_knowing(&servers, &secret, &account, stream, before.as_deref())?;
+                Ok((session, before, socket))
+            })
+        };
+        let secret = self.credential.secret()?;
+        let signed_in = match attempt(&secret) {
+            Err(error) if error.is::<SignedOut>() && self.credential.refused(&secret) => {
+                let secret = self.credential.secret()?;
+                attempt(&secret).map_err(|error| {
+                    if error.is::<SignedOut>() {
+                        self.credential.refused(&secret);
+                        token_refused("IMAP")
+                    } else {
+                        error
+                    }
+                })
+            }
+            result => result,
+        };
+        let (mut session, before, socket) = match signed_in {
+            Ok(signed_in) => signed_in,
+            Err(error) => {
+                // What was known may be what failed: the next sign-in asks.
+                if known.is_some() {
+                    self.watch.keep_known(None);
+                }
+                return Err(error);
+            }
+        };
+        let after = match known.as_ref().filter(|k| !k.after.is_empty()) {
+            Some(known) => known.after.clone(),
+            None => {
+                let after = session
+                    .capabilities()
+                    .map(|c| ability_names(&c))
+                    .unwrap_or_default();
+                self.watch.keep_known(Some(Known {
+                    before,
+                    after: after.clone(),
+                }));
+                after
+            }
+        };
+        let c = |name: &str| can(&after, name);
+        let (abilities, idle, enable, qresync) = (
+            Abilities {
+                uid_move: c("MOVE"),
+                uidplus: c("UIDPLUS"),
+                condstore: c("CONDSTORE") || c("QRESYNC"),
+                qresync: false,
+                preview: c("PREVIEW"),
+            },
+            c("IDLE"),
+            c("ENABLE"),
+            c("QRESYNC"),
+        );
+        let mut abilities = abilities;
+        if qresync && enable && session.run_command_and_check_ok("ENABLE QRESYNC").is_ok() {
+            // QRESYNC includes CONDSTORE: HIGHESTMODSEQ on every SELECT, and VANISHED.
+            abilities.qresync = true;
+        } else if abilities.condstore && enable {
+            // So that every SELECT says HIGHESTMODSEQ (RFC 7162 3.1). Servers that keep
+            // mod-sequences say it anyway; a refusal leaves the feed asking for all flags.
+            let _ = session.run_command_and_check_ok("ENABLE CONDSTORE");
+        }
+        self.watch.state.lock().unwrap().can_idle = Some(idle);
+        Ok(Connection {
+            session,
+            abilities,
+            selected: None,
+            validity: 0,
+            no_charset: false,
+            socket,
+            used: Instant::now(),
+        })
+    }
+
+    /// The folders and what each is for. Special-use attributes first; names when the
+    /// server has none (Sent, Sent Items, Deleted Messages…).
+    fn folders(&self, connection: &mut Connection) -> Result<Vec<Folder>> {
+        if let Some(folders) = self.folders.lock().unwrap().clone() {
+            return Ok(folders);
+        }
+        let names = connection.session.list(Some(""), Some("*"))?;
+        *self.hierarchy.lock().unwrap() = Hierarchy::of(
+            names
+                .iter()
+                .filter(|name| folder_name_ok(name.name()))
+                .map(|name| (name.name(), name.delimiter())),
+        );
+        let gmail = self.servers.is_gmail();
+        let zoho = self.servers.imap.is_zoho();
+        let found: Vec<(Folder, bool)> = names
+            .iter()
+            .filter(|name| folder_name_ok(name.name()))
+            .filter(|name| !(zoho && zoho_own_folder(name.name())))
+            .filter_map(|name| {
+                let (role, flagged) =
+                    folder_role(name.name(), name.delimiter(), name.attributes(), gmail)?;
+                Some((
+                    Folder {
+                        name: name.name().to_string(),
+                        role,
+                    },
+                    flagged,
+                ))
+            })
+            .collect();
+        let mut folders = one_per_role(found);
+        if !folders.iter().any(|f| f.role == Role::Inbox) {
+            folders.insert(
+                0,
+                Folder {
+                    name: "INBOX".into(),
+                    role: Role::Inbox,
+                },
+            );
+        }
+        *self.folders.lock().unwrap() = Some(folders.clone());
+        Ok(folders)
+    }
+
+    fn folder(&self, connection: &mut Connection, role: Role) -> Result<Option<Folder>> {
+        Ok(self
+            .folders(connection)?
+            .into_iter()
+            .find(|f| f.role == role))
+    }
+
+    /// Archive, made if the server has none: Done needs somewhere to put mail. On Gmail's
+    /// servers All Mail, where mail with no other label is: no folder is made.
+    fn archive(&self, connection: &mut Connection) -> Result<Folder> {
+        if let Some(folder) = self.folder(connection, Role::Archive)? {
+            return Ok(folder);
+        }
+        if self.servers.is_gmail()
+            && let Some(folder) = self.folder(connection, Role::All)?
+        {
+            return Ok(folder);
+        }
+        let _ = connection.session.create("Archive");
+        *self.folders.lock().unwrap() = None;
+        self.folder(connection, Role::Archive)?
+            .ok_or_else(|| anyhow!("There is no Archive folder, and one could not be made."))
+    }
+
+    fn select(connection: &mut Connection, folder: &str) -> Result<::imap::types::Mailbox> {
+        // Not known until the server says: a SELECT that fails may still have changed it.
+        connection.selected = None;
+        let mailbox = select_folder(&mut connection.session, folder)?;
+        connection.selected = Some(folder.to_string());
+        connection.validity = mailbox.uid_validity.unwrap_or(0);
+        Ok(mailbox)
+    }
+
+    // ---------------------------------------------------------------- index
+
+    /// Brings one folder's index up to date with the server: new messages, flags that
+    /// changed, messages that went. Each thread touched goes into the feed.
+    ///
+    /// With CONDSTORE: nothing is asked when nothing moved (`unchanged`); otherwise only
+    /// the flags changed since the last look, and the UIDs there are (no flags) only when
+    /// the count says some may have gone. Without it, every indexed message's flags.
+    fn sync_folder(&self, connection: &mut Connection, folder: &Folder) -> Result<()> {
+        let started = std::time::Instant::now();
+        let lock = self.folder_lock(&folder.name);
+        let _indexing = lock.lock().unwrap();
+        let mailbox = Self::select(connection, &folder.name)?;
+        let validity = mailbox.uid_validity.unwrap_or(0);
+        let next = mailbox.uid_next.unwrap_or(0);
+        let now = Seen {
+            next,
+            exists: mailbox.exists,
+            mod_seq: mailbox
+                .highest_mod_seq
+                .filter(|_| connection.abilities.condstore),
+        };
+        let mut known = self
+            .state
+            .lock()
+            .unwrap()
+            .folders
+            .get(&folder.name)
+            .cloned()
+            .unwrap_or_default();
+        let fresh = known.uid_validity != validity || known.uid_next == 0;
+        let uncounted = known.messages.values().any(|e| e.has_attachments.is_none());
+        if !fresh && !uncounted && unchanged(&known, now) {
+            if let Some(known) = self.state.lock().unwrap().folders.get_mut(&folder.name) {
+                known.synced = Some(now_secs());
+            }
+            return Ok(());
+        }
+        let mut touched: Vec<(String, bool)> = Vec::new();
+        // A folder looked at for the first time: its messages are no change to anything
+        // listed, except to threads already indexed elsewhere (a label they have, a reply).
+        // A large account would otherwise flood the feed with every message of every
+        // folder, and expire it (`LOG_KEEP`), which lists every mailbox again.
+        let first_look = known.uid_next == 0 && known.messages.is_empty();
+        if fresh {
+            // First look, or the server numbered the folder anew: index its newest.
+            for entry in known.messages.values() {
+                touched.push((entry.thread.clone(), false));
+            }
+            known = Indexed {
+                uid_validity: validity,
+                ..Default::default()
+            };
+            let (uids, whole) = newest_uids(&mut connection.session, mailbox.exists, next, FIRST)?;
+            known.oldest = uids.first().copied().unwrap_or(next.max(1));
+            known.complete = whole;
+            for (uid, entry) in self.fetch_rows(connection, &folder.name, &uids)? {
+                touched.push((entry.thread.clone(), false));
+                known.messages.insert(uid, entry);
+            }
+            // For the debug log: which kind of folder, never its name (a label's name is
+            // the user's own).
+            eprintln!(
+                "nimbra: indexed {} ({} of {} messages) in {} ms",
+                folder_kind(folder),
+                known.messages.len(),
+                mailbox.exists,
+                started.elapsed().as_millis()
+            );
+        } else {
+            let mut came = 0;
+            if next > known.uid_next {
+                let uids: Vec<u32> = connection
+                    .session
+                    .uid_search(format!("UID {}:*", known.uid_next.max(1)))?
+                    .into_iter()
+                    .filter(|uid| *uid >= known.uid_next)
+                    .collect();
+                came = uids.len();
+                let filing = self.files_mail(folder);
+                for (uid, entry) in self.fetch_rows(connection, &folder.name, &uids)? {
+                    let arrival = !entry.seen
+                        && (folder.role == Role::Inbox || (filing && !in_gmail_inbox(&entry)));
+                    touched.push((entry.thread.clone(), arrival));
+                    known.messages.insert(uid, entry);
+                }
+            }
+            if known.oldest > 0 && !known.messages.is_empty() {
+                let range = known.looked_at();
+                // On Gmail's servers a label added or taken off is a change too.
+                let flags = if self.servers.is_gmail() {
+                    "(UID FLAGS X-GM-LABELS)"
+                } else {
+                    "(UID FLAGS)"
+                };
+                match (known.mod_seq, now.mod_seq) {
+                    // QRESYNC, and known since when: what changed and what went, in one
+                    // FETCH (an expunge raises HIGHESTMODSEQ there, so none went if it
+                    // did not move).
+                    (Some(since), Some(highest)) if connection.abilities.qresync => {
+                        if highest != since {
+                            let fetched = connection.session.uid_fetch(
+                                &range,
+                                format!("{flags} (CHANGEDSINCE {since} VANISHED)"),
+                            )?;
+                            take_flags(&mut known, &fetched, &mut touched);
+                            let gone = vanished(connection.session.take_all_unsolicited());
+                            drop_vanished(&mut known, &gone, &mut touched);
+                        }
+                    }
+                    // CONDSTORE, and known since when: what changed, then what went.
+                    (Some(since), Some(highest)) => {
+                        if highest != since {
+                            let fetched = connection
+                                .session
+                                .uid_fetch(&range, format!("{flags} (CHANGEDSINCE {since})"))?;
+                            take_flags(&mut known, &fetched, &mut touched);
+                            if falls_short(&fetched, highest) {
+                                let fetched = connection.session.uid_fetch(&range, flags)?;
+                                take_flags(&mut known, &fetched, &mut touched);
+                            }
+                        }
+                        if may_have_gone(known.exists, came, now.exists) {
+                            let present = connection.session.uid_search(format!("UID {range}"))?;
+                            drop_gone(&mut known, &present, &mut touched);
+                        }
+                    }
+                    // Flags and what went, for everything indexed.
+                    _ => {
+                        let fetched = connection.session.uid_fetch(&range, flags)?;
+                        let present = take_flags(&mut known, &fetched, &mut touched);
+                        drop_gone(&mut known, &present, &mut touched);
+                    }
+                }
+            }
+            if uncounted {
+                recheck_attachments(self, connection, &folder.name, &mut known, &mut touched)?;
+            }
+        }
+        known.uid_next = next.max(known.uid_next);
+        known.exists = Some(now.exists);
+        known.mod_seq = now.mod_seq;
+        known.synced = Some(now_secs());
+        let mut state = self.state.lock().unwrap();
+        if first_look {
+            let elsewhere: HashSet<&str> = state
+                .folders
+                .iter()
+                .filter(|(name, _)| **name != folder.name)
+                .flat_map(|(_, other)| other.messages.values().map(|e| e.thread.as_str()))
+                .collect();
+            touched.retain(|(thread, _)| elsewhere.contains(thread.as_str()));
+        }
+        state.folders.insert(folder.name.clone(), known);
+        let mut noted = HashSet::new();
+        for (thread, arrival) in touched {
+            if noted.insert((thread.clone(), arrival)) {
+                let kind = match (arrival, folder.role) {
+                    (false, _) => Arrival::No,
+                    (true, Role::Inbox) => Arrival::Inbox,
+                    (true, _) => Arrival::Elsewhere,
+                };
+                state.note(&thread, kind);
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the previews of the rows whose own were short (`preview_due`) again, on the
+    /// background connection: the server's own (PREVIEW), and where that is short too, from
+    /// the start of the HTML version (`HTML_PREVIEW_BYTES`). The threads they made longer go
+    /// in the feed. Each row is tried once: what fails or comes out no better is left.
+    fn fill_previews(&self) {
+        let folders: Vec<String> = {
+            let state = self.state.lock().unwrap();
+            state
+                .folders
+                .iter()
+                .filter(|(_, known)| known.messages.values().any(|e| e.preview_due.is_some()))
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        for folder in folders {
+            let lock = self.folder_lock(&folder);
+            let (validity, due) = {
+                let _indexing = lock.lock().unwrap();
+                let mut state = self.state.lock().unwrap();
+                let Some(known) = state.folders.get_mut(&folder) else {
+                    continue;
+                };
+                let due: HashMap<u32, PreviewDue> = known
+                    .messages
+                    .iter_mut()
+                    .filter_map(|(uid, entry)| Some((*uid, entry.preview_due.take()?)))
+                    .collect();
+                (known.uid_validity, due)
+            };
+            let mut uids: Vec<u32> = due.keys().copied().collect();
+            uids.sort_unstable();
+            let found = crate::quota::background(|| {
+                self.with(true, |connection| {
+                    let mailbox = Self::select(connection, &folder)?;
+                    if mailbox.uid_validity.unwrap_or(0) != validity {
+                        return Ok(Vec::new());
+                    }
+                    let mut found = Vec::new();
+                    if connection.abilities.preview {
+                        for batch in uids.chunks(100) {
+                            let set = batch.iter().map(u32::to_string).collect::<Vec<_>>();
+                            let command = format!("UID FETCH {} (UID PREVIEW)", set.join(","));
+                            let (reply, done) = connection.session.run(command)?;
+                            for (uid, text) in previews(reply.get(..done).unwrap_or_default()) {
+                                let alternative = due.get(&uid).is_some_and(|d| d.alternative);
+                                found.push((uid, crate::mime::plain_snippet(&text, alternative)));
+                            }
+                        }
+                    }
+                    // Still short: from the start of the HTML versions.
+                    let made: HashSet<u32> = found
+                        .iter()
+                        .filter(|(_, preview)| preview.chars().count() >= SHORT_PREVIEW)
+                        .map(|(uid, _)| *uid)
+                        .collect();
+                    let html: Vec<(u32, &HtmlPart)> = uids
+                        .iter()
+                        .filter(|uid| !made.contains(uid))
+                        .filter_map(|uid| Some((*uid, due.get(uid)?.html.as_ref()?)))
+                        .collect();
+                    found.extend(self.html_previews(connection, &folder, &html)?);
+                    Ok(found)
+                })
+            });
+            let Ok(found) = found else { continue };
+            let _indexing = lock.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            let Some(known) = state.folders.get_mut(&folder) else {
+                continue;
+            };
+            if known.uid_validity != validity {
+                continue;
+            }
+            let mut touched = Vec::new();
+            for (uid, preview) in found {
+                let Some(entry) = known.messages.get_mut(&uid) else {
+                    continue;
+                };
+                if preview.chars().count() > entry.snippet.chars().count() {
+                    entry.snippet = preview;
+                    touched.push(entry.thread.clone());
+                }
+            }
+            for thread in touched {
+                state.note(&thread, Arrival::No);
+            }
+        }
+    }
+
+    /// Previews made from the start of these messages' HTML versions (`HTML_PREVIEW_BYTES`),
+    /// by UID.
+    fn html_previews(
+        &self,
+        connection: &mut Connection,
+        folder: &str,
+        parts: &[(u32, &HtmlPart)],
+    ) -> Result<Vec<(u32, String)>> {
+        let mut by_section: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+        for (uid, part) in parts {
+            by_section.entry(&part.section).or_default().push(*uid);
+        }
+        let heads: HashMap<u32, &str> = parts.iter().map(|(uid, p)| (*uid, &*p.head)).collect();
+        let mut found = Vec::new();
+        for (section, uids) in by_section {
+            let query = format!("(UID BODY.PEEK[{section}]<0.{HTML_PREVIEW_BYTES}>)");
+            let path = section_path(section);
+            self.fetch_readable(
+                connection,
+                folder,
+                &uids,
+                &query,
+                None,
+                &mut |_, fetched| {
+                    for fetch in fetched.iter() {
+                        let (Some(uid), Some(body)) = (fetch.uid, fetch.section(&path)) else {
+                            continue;
+                        };
+                        let Some(head) = heads.get(&uid) else {
+                            continue;
+                        };
+                        let part = [head.as_bytes(), b"\r\n", body].concat();
+                        found.push((uid, crate::mime::snippet(&part)));
+                    }
+                },
+            )?;
+        }
+        Ok(found)
+    }
+
+    /// Indexes up to `MORE` older messages of a folder. False when it has no more.
+    fn extend_folder(&self, connection: &mut Connection, folder: &Folder) -> Result<bool> {
+        let known = self
+            .state
+            .lock()
+            .unwrap()
+            .folders
+            .get(&folder.name)
+            .cloned();
+        if known.is_none() {
+            self.sync_folder(connection, folder)?;
+            return Ok(true);
+        }
+        let lock = self.folder_lock(&folder.name);
+        let _indexing = lock.lock().unwrap();
+        // As it is now the folder is this connection's: another may have extended it.
+        let known = self
+            .state
+            .lock()
+            .unwrap()
+            .folders
+            .get(&folder.name)
+            .cloned();
+        let Some(mut known) = known else {
+            return Ok(true);
+        };
+        if known.complete || known.oldest <= 1 {
+            return Ok(false);
+        }
+        Self::select(connection, &folder.name)?;
+        let (uids, whole) = uids_before(&mut connection.session, known.oldest, MORE)?;
+        // What was indexed reached back to this date. A message found now that is newer
+        // (moved or imported: an old UID's slot, a later date) sorts among rows already
+        // listed, above where paging has got to: the feed says so, so the lists and the
+        // apps' stores take it in rather than miss it; one of that very time too, which may
+        // sort above a page's cursor (`settled`). So does one joining a thread already
+        // indexed (your old reply to it in Sent): its row counts one more message.
+        let reached = known.edge_ms();
+        known.complete = whole;
+        if let Some(first) = uids.first() {
+            known.oldest = *first;
+        }
+        let rows = self.fetch_rows(connection, &folder.name, &uids)?;
+        let mut state = self.state.lock().unwrap();
+        let mut noted = joined(
+            &rows,
+            state
+                .folders
+                .values()
+                .flat_map(|other| other.messages.values()),
+        );
+        for thread in &noted {
+            state.note(thread, Arrival::No);
+        }
+        for (uid, entry) in rows {
+            if reached.is_some_and(|reached| entry.timestamp_ms >= reached)
+                && noted.insert(entry.thread.clone())
+            {
+                state.note(&entry.thread, Arrival::No);
+            }
+            known.messages.insert(uid, entry);
+        }
+        state.folders.insert(folder.name.clone(), known);
+        Ok(!uids.is_empty())
+    }
+
+    /// Fetches the list-row data of these messages, in batches. The folder is selected
+    /// first unless it is already (its UIDVALIDITY is then the one its SELECT said).
+    fn fetch_rows(
+        &self,
+        connection: &mut Connection,
+        folder: &str,
+        uids: &[u32],
+    ) -> Result<Vec<(u32, Entry)>> {
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if connection.selected.as_deref() != Some(folder) {
+            Self::select(connection, folder)?;
+        }
+        let mut rows = Vec::new();
+        let receiver = self.receiver();
+        let preview = connection.abilities.preview;
+        let take = &mut |validity: u32, fetched: &::imap::types::Fetches| {
+            for fetch in fetched.iter() {
+                let Some(uid) = fetch.uid else { continue };
+                let header = fetch.header().unwrap_or_default();
+                let Some(headers) = crate::mime::headers(header) else {
+                    continue;
+                };
+                let mut partial = header.to_vec();
+                partial.extend_from_slice(fetch.text().unwrap_or_default());
+                let (seen, flagged) = flags_of(fetch.flags());
+                let snippet = crate::mime::snippet(&partial);
+                let key = message_key(folder, validity, uid);
+                let message_id = if crate::mail::is_message_id(&headers.message_id) {
+                    headers.message_id.clone()
+                } else {
+                    format!("<{key}@nimbra.invalid>")
+                };
+                let timestamp_ms = crate::mail::shown_time(
+                    Some(headers.timestamp_ms),
+                    fetch.internal_date().map_or(0, |d| d.timestamp_millis()),
+                );
+                let results = crate::mail::provider_results(&headers.authentication, &receiver);
+                let dmarc_domain =
+                    crate::mail::dmarc_domain(&results, &headers.from.address, &receiver);
+                let authenticity =
+                    crate::mail::authenticity(&results, &headers.from.address, &receiver);
+                rows.push((
+                    uid,
+                    Entry {
+                        thread: thread_id_for(
+                            &headers.references,
+                            headers.in_reply_to.as_deref(),
+                            &message_id,
+                        ),
+                        message_id,
+                        dmarc_domain,
+                        authenticity,
+                        has_attachments: fetch.bodystructure().map(has_attachment),
+                        labels: fetch.gmail_labels().map(gmail_labels),
+                        preview_due: preview_due(
+                            preview,
+                            &snippet,
+                            fetch.text(),
+                            fetch.bodystructure(),
+                        ),
+                        from: headers.from,
+                        to: headers.to,
+                        cc: headers.cc,
+                        subject: headers.subject,
+                        timestamp_ms,
+                        snippet,
+                        seen,
+                        flagged,
+                    },
+                ));
+            }
+        };
+        let (query, plain) = if self.servers.is_gmail() {
+            (GMAIL_ROW_FETCH, GMAIL_ROW_FETCH_PLAIN)
+        } else {
+            (ROW_FETCH, ROW_FETCH_PLAIN)
+        };
+        self.fetch_readable(connection, folder, uids, query, Some(plain), take)?;
+        Ok(rows)
+    }
+
+    /// Fetches `query` for `uids` of `folder`, 100 at a time, handing each reply to `take`
+    /// with the folder's UIDVALIDITY. The folder is selected first unless it is already.
+    ///
+    /// A reply the IMAP library cannot read (a message described in a way its parser does
+    /// not know) fails its whole batch, and leaves the connection in the middle of it. The
+    /// connection is then opened again and the batch asked with `simpler`, when given;
+    /// failing that, it is halved down to the message at fault, which is passed over. One
+    /// message never stops a folder from loading.
+    fn fetch_readable(
+        &self,
+        connection: &mut Connection,
+        folder: &str,
+        uids: &[u32],
+        query: &str,
+        simpler: Option<&str>,
+        take: &mut dyn FnMut(u32, &::imap::types::Fetches),
+    ) -> Result<()> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        if connection.selected.as_deref() != Some(folder) {
+            Self::select(connection, folder)?;
+        }
+        for batch in uids.chunks(100) {
+            self.fetch_part(connection, folder, batch, query, simpler, take)?;
+        }
+        Ok(())
+    }
+
+    /// One batch of `fetch_readable` (`readable` says what is asked in what order).
+    fn fetch_part(
+        &self,
+        connection: &mut Connection,
+        folder: &str,
+        uids: &[u32],
+        query: &str,
+        simpler: Option<&str>,
+        take: &mut dyn FnMut(u32, &::imap::types::Fetches),
+    ) -> Result<()> {
+        let ask = &mut |uids: &[u32], query: &str| -> Result<Option<::imap::Error>> {
+            let set = uid_set(uids);
+            if set.is_empty() {
+                return Ok(None);
+            }
+            match connection.session.uid_fetch(&set, query) {
+                Ok(fetched) => {
+                    take(connection.validity, &fetched);
+                    Ok(None)
+                }
+                // Left in the middle of a reply: a new connection, on the same folder.
+                Err(error) if unreadable(&error) => {
+                    *connection = self.open()?;
+                    Self::select(connection, folder)?;
+                    Ok(Some(error))
+                }
+                Err(error) => Err(error.into()),
+            }
+        };
+        let host = &self.servers.imap.host;
+        readable(uids, query, simpler, ask, &mut |uid, error| {
+            eprintln!(
+                "nimbra: {host} sent UID {uid} of {folder} in a form that could not be read, \
+                 so it was passed over ({error})"
+            );
+        })
+    }
+
+    /// Makes sure the folders are indexed (once each), and keeps the index.
+    fn ensure_indexed(&self, connection: &mut Connection, folders: &[Folder]) -> Result<()> {
+        let indexed = |name: &str| self.state.lock().unwrap().folders.contains_key(name);
+        for folder in folders {
+            if indexed(&folder.name) {
+                continue;
+            }
+            // Another connection may be indexing it (a thread fetched ahead, the feed): its
+            // index is waited for rather than made again, a round trip or more each.
+            drop(self.folder_lock(&folder.name).lock().unwrap());
+            if !indexed(&folder.name) {
+                self.sync_folder(connection, folder)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every folder whose labels show on rows: all but Trash and Junk, up to a limit. On
+    /// Gmail's servers the inbox, Sent, Drafts and All Mail: each message says its labels
+    /// (`Entry::labels`), so the folder of every label is not looked at (each would hold
+    /// its messages again).
+    fn label_folders(&self, connection: &mut Connection) -> Result<Vec<Folder>> {
+        let folders = self.folders(connection)?;
+        Ok(self.gmail_way(&folders).unwrap_or_else(|| capped(&folders)))
+    }
+
+    /// Gmail's own folders, where it has All Mail: the inbox, Sent, Drafts and All Mail.
+    /// `None` elsewhere.
+    fn gmail_way(&self, folders: &[Folder]) -> Option<Vec<Folder>> {
+        if !self.servers.is_gmail() || !folders.iter().any(|f| f.role == Role::All) {
+            return None;
+        }
+        Some(
+            folders
+                .iter()
+                .filter(|f| matches!(f.role, Role::Inbox | Role::Sent | Role::Drafts | Role::All))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// The folders a mailbox lists from.
+    fn view_folders(
+        &self,
+        connection: &mut Connection,
+        view: View,
+        label_id: Option<&str>,
+    ) -> Result<Vec<Folder>> {
+        let folders = self.folders(connection)?;
+        let of = |role: Role| folders.iter().filter(|f| f.role == role).cloned().collect();
+        let all_mail = self.gmail_way(&folders).is_some();
+        // Every account's mailbox is listed here as this account's own.
+        Ok(match view.base() {
+            // (A base is never every account's.)
+            View::Inbox | View::Every(_) | View::Primary => of(Role::Inbox),
+            View::Sent => of(Role::Sent),
+            View::Drafts => of(Role::Drafts),
+            View::Trash => of(Role::Trash),
+            View::Spam => of(Role::Junk),
+            // Gmail's servers: Done, All Mail, Starred and search read All Mail, which has
+            // every message once.
+            View::Done | View::Starred | View::AllMail | View::Search if all_mail => of(Role::All),
+            View::Done => of(Role::Archive),
+            View::Label(_) => folders
+                .iter()
+                .filter(|f| Some(f.label().as_str()) == label_id)
+                .cloned()
+                .collect(),
+            // A search looks in every folder, however many: one left out would hide what
+            // it holds. Only those with a match are indexed (`search_folder`).
+            View::Search => folders
+                .iter()
+                .filter(|f| !matches!(f.role, Role::Trash | Role::Junk | Role::Drafts))
+                .cloned()
+                .collect(),
+            // Every folder: the background fill keeps All Mail, so nothing is left out of
+            // the mail kept on the device, however many folders there are.
+            View::AllMail => folders
+                .iter()
+                .filter(|f| !matches!(f.role, Role::Trash | Role::Junk | Role::Drafts))
+                .cloned()
+                .collect(),
+            View::Starred => capped(
+                &folders
+                    .iter()
+                    .filter(|f| !matches!(f.role, Role::Trash | Role::Junk | Role::Drafts))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            ),
+            // Gmail's own, and the ones kept on this Mac: nothing here.
+            View::Updates
+            | View::Promotions
+            | View::Social
+            | View::Important
+            | View::Snoozed
+            | View::Reminders
+            | View::Scheduled => Vec::new(),
+        })
+    }
+
+    /// Threads from the index, as list rows, newest first.
+    fn rows(&self, folders: &[Folder], recipient: bool) -> Vec<Summary> {
+        let state = self.state.lock().unwrap();
+        // Every copy of every message, by thread.
+        let mut threads: HashMap<&str, Vec<(&Folder, &Entry)>> = HashMap::new();
+        for folder in folders {
+            if let Some(known) = state.folders.get(&folder.name) {
+                for entry in known.messages.values() {
+                    threads
+                        .entry(&entry.thread)
+                        .or_default()
+                        .push((folder, entry));
+                }
+            }
+        }
+        let mut rows: Vec<Summary> = threads
+            .into_iter()
+            .map(|(id, copies)| summary(id, &copies, recipient))
+            .collect();
+        rows.sort_by(|a, b| row_key(b).cmp(&row_key(a)));
+        rows
+    }
+
+    /// Whether `folder` has had mail since it was indexed: its UIDNEXT (STATUS, one line,
+    /// no SELECT) is past the index's. Unknown (a failed STATUS) is no.
+    fn mail_came(&self, connection: &mut Connection, folder: &Folder) -> bool {
+        if connection.selected.as_deref() == Some(folder.name.as_str()) {
+            // STATUS is not for the selected folder (RFC 3501).
+            connection.selected = None;
+            let _ = connection.session.close();
+        }
+        let Ok(status) = connection.session.status(&folder.name, "(UIDNEXT)") else {
+            return false;
+        };
+        let known = self
+            .state
+            .lock()
+            .unwrap()
+            .folders
+            .get(&folder.name)
+            .map_or(0, |k| k.uid_next);
+        status.uid_next.is_some_and(|next| next > known)
+    }
+
+    /// Whether an unread message arriving in `folder` is mail filed away
+    /// (`Changes::new_unread_elsewhere`): the folder is one of the user's own, not Blocked.
+    fn files_mail(&self, folder: &Folder) -> bool {
+        folder.role == Role::Label
+            && !crate::blocking::is_label(&self.hierarchy.lock().unwrap().path(&folder.name))
+    }
+
+    /// Finds the replies to an old thread that Sent and Drafts (`folders`) are not indexed
+    /// back to, and indexes them: a folder is searched below its oldest UID indexed when the
+    /// thread's oldest message we have (`copies`) is older than it is indexed back to
+    /// (`Indexed::behind`), once while its index stays as it is (`RepliesSearched`). The
+    /// server is asked for the messages naming the thread's root (References, In-Reply-To,
+    /// Message-ID), at most `OLDER_REPLIES` a folder; those that are in the thread stay, and
+    /// the thread goes in the feed, for its row to count them. Whether any was found.
+    ///
+    /// Only an extra: a search the server refuses is passed over (and not made again while
+    /// the index stays), and the thread opens with what the index has. One cut short by the
+    /// connection (a timeout) leaves it mid-reply: it is opened again, and the search is
+    /// made at the next open. Only when it cannot be opened again is that the error.
+    fn older_replies(
+        &self,
+        connection: &mut Connection,
+        folders: &[Folder],
+        thread: &str,
+        copies: &[(Folder, u32, Entry)],
+    ) -> Result<bool> {
+        let Some(first) = copies.iter().map(|(_, _, e)| e.timestamp_ms).min() else {
+            return Ok(false);
+        };
+        let behind: Vec<&Folder> = {
+            let state = self.state.lock().unwrap();
+            folders
+                .iter()
+                .filter(|folder| {
+                    state
+                        .folders
+                        .get(&folder.name)
+                        .is_some_and(|known| known.behind(first))
+                })
+                .collect()
+        };
+        if behind.is_empty() {
+            return Ok(false);
+        }
+        let mut found = false;
+        let mut root = None;
+        for folder in behind {
+            let Err(error) = self
+                .replies_in(connection, folder, thread, copies, &mut root)
+                .map(|any| found |= any)
+            else {
+                continue;
+            };
+            // Never the error itself: it may repeat the search, a Message-ID.
+            eprintln!(
+                "nimbra: a search of {} for an old conversation's replies failed, \
+                 so it was passed over",
+                folder_kind(folder)
+            );
+            if broken(&error) {
+                self.replies_searched
+                    .lock()
+                    .unwrap()
+                    .forget_in(thread, &folder.name);
+                match self.open() {
+                    Ok(fresh) => *connection = fresh,
+                    Err(_) => return Err(error),
+                }
+            }
+            break;
+        }
+        Ok(found)
+    }
+
+    /// `older_replies` in one folder. `root` is the thread's root, quoted, once read.
+    fn replies_in(
+        &self,
+        connection: &mut Connection,
+        folder: &Folder,
+        thread: &str,
+        copies: &[(Folder, u32, Entry)],
+        root: &mut Option<Option<String>>,
+    ) -> Result<bool> {
+        let lock = self.folder_lock(&folder.name);
+        let _indexing = lock.lock().unwrap();
+        let Some(known) = self
+            .state
+            .lock()
+            .unwrap()
+            .folders
+            .get(&folder.name)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        if known.whole() {
+            return Ok(false);
+        }
+        let first = self.replies_searched.lock().unwrap().first(
+            thread,
+            &folder.name,
+            known.uid_validity,
+            known.oldest,
+        );
+        if !first {
+            return Ok(false);
+        }
+        if root.is_none() {
+            let read = self.thread_root(connection, thread, copies)?;
+            *root = Some(read.map(|r| quote(&r)).transpose()?);
+        }
+        let Some(Some(root)) = root.as_ref() else {
+            return Ok(false);
+        };
+        Self::select(connection, &folder.name)?;
+        if connection.validity != known.uid_validity {
+            return Ok(false);
+        }
+        let mut uids: Vec<u32> = connection
+            .session
+            .uid_search(format!(
+                "UID 1:{} OR HEADER References {root} \
+                 OR HEADER In-Reply-To {root} HEADER Message-ID {root}",
+                known.oldest - 1
+            ))?
+            .into_iter()
+            .filter(|uid| *uid < known.oldest && !known.messages.contains_key(uid))
+            .collect();
+        uids.sort_unstable();
+        let uids = uids.split_off(uids.len().saturating_sub(OLDER_REPLIES));
+        let rows: Vec<(u32, Entry)> = self
+            .fetch_rows(connection, &folder.name, &uids)?
+            .into_iter()
+            .filter(|(_, entry)| entry.thread == thread)
+            .collect();
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        let mut state = self.state.lock().unwrap();
+        let Some(known) = state
+            .folders
+            .get_mut(&folder.name)
+            .filter(|known| known.uid_validity == connection.validity)
+        else {
+            return Ok(false);
+        };
+        known.messages.extend(rows);
+        // Other threads' replies found before go when there are too many to look at in one
+        // command: those threads find them again when opened.
+        let dropped = known.cap_below(UIDS_AT_ONCE, thread);
+        self.replies_searched.lock().unwrap().forget(&dropped);
+        for other in &dropped {
+            state.note(other, Arrival::No);
+        }
+        state.note(thread, Arrival::No);
+        Ok(true)
+    }
+
+    /// The Message-ID a thread is named after (`thread_id_for`): a copy's own, when it is
+    /// the first message, else read from the References and In-Reply-To of its oldest copy.
+    /// None when it cannot be had, or is not a Message-ID (it is searched for).
+    fn thread_root(
+        &self,
+        connection: &mut Connection,
+        thread: &str,
+        copies: &[(Folder, u32, Entry)],
+    ) -> Result<Option<String>> {
+        if let Some((_, _, entry)) = copies
+            .iter()
+            .find(|(_, _, entry)| thread_id(&entry.message_id) == thread)
+        {
+            let root = entry.message_id.trim();
+            return Ok(crate::mail::is_message_id(root).then(|| root.to_string()));
+        }
+        let Some((folder, uid, _)) = copies.iter().min_by_key(|(_, _, entry)| entry.timestamp_ms)
+        else {
+            return Ok(None);
+        };
+        Self::select(connection, &folder.name)?;
+        let fetched = connection.session.uid_fetch(
+            uid.to_string(),
+            "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID REFERENCES IN-REPLY-TO)])",
+        )?;
+        let Some(headers) = fetched
+            .iter()
+            .find(|fetch| fetch.uid == Some(*uid))
+            .and_then(|fetch| crate::mime::headers(fetch.header()?))
+        else {
+            return Ok(None);
+        };
+        let root = headers
+            .references
+            .first()
+            .map(String::as_str)
+            .or(headers.in_reply_to.as_deref())
+            .unwrap_or(&headers.message_id)
+            .trim()
+            .to_string();
+        Ok((thread_id(&root) == thread && crate::mail::is_message_id(&root)).then_some(root))
+    }
+
+    /// The thread a message in the index is in.
+    fn thread_of(&self, folder: &str, uid: u32) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .folders
+            .get(folder)?
+            .messages
+            .get(&uid)
+            .map(|entry| entry.thread.clone())
+    }
+
+    /// All the copies of a thread's messages: folder, UID and entry.
+    fn copies(
+        &self,
+        connection: &mut Connection,
+        thread: &str,
+    ) -> Result<Vec<(Folder, u32, Entry)>> {
+        let folders = self.folders(connection)?;
+        Ok(self.copies_in(&folders, thread))
+    }
+
+    /// `copies_in` for many threads, from one look at the index: each thread's copies in
+    /// the same order `copies_in` gives them.
+    fn copies_of<'a>(
+        &self,
+        folders: &[Folder],
+        threads: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, Vec<(Folder, u32, Entry)>> {
+        let wanted: HashSet<&str> = threads.into_iter().collect();
+        let state = self.state.lock().unwrap();
+        let mut copies: HashMap<String, Vec<(Folder, u32, Entry)>> = HashMap::new();
+        for folder in folders {
+            if let Some(known) = state.folders.get(&folder.name) {
+                for (uid, entry) in &known.messages {
+                    if wanted.contains(entry.thread.as_str()) {
+                        copies.entry(entry.thread.clone()).or_default().push((
+                            folder.clone(),
+                            *uid,
+                            entry.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        copies
+    }
+
+    /// `copies`, in these folders.
+    fn copies_in(&self, folders: &[Folder], thread: &str) -> Vec<(Folder, u32, Entry)> {
+        let state = self.state.lock().unwrap();
+        let mut copies = Vec::new();
+        for folder in folders {
+            if let Some(known) = state.folders.get(&folder.name) {
+                for (uid, entry) in &known.messages {
+                    if entry.thread == thread {
+                        copies.push((folder.clone(), *uid, entry.clone()));
+                    }
+                }
+            }
+        }
+        copies
+    }
+
+    /// The folders as last listed, without waiting for a connection; listed now (on the
+    /// account's connection) when they are not known yet.
+    fn known_folders(&self) -> Result<Vec<Folder>> {
+        if let Some(folders) = self.folders.lock().unwrap().clone() {
+            return Ok(folders);
+        }
+        self.with(true, |connection| self.folders(connection))
+    }
+
+    /// Saves the index, unless the store is not open yet.
+    fn save(&self) {
+        let Some(store) = self.store.lock().unwrap().clone() else {
+            return;
+        };
+        let taken = store.snapshot();
+        let known = self.watch.known();
+        let mut state = self.state.lock().unwrap();
+        state.known = known;
+        if store.save_newest(INDEX, &*state, taken).is_err() {
+            eprintln!("nimbra: could not save the mail index");
+        }
+    }
+
+    fn the_folders_for(
+        &self,
+        connection: &mut Connection,
+        view: View,
+        label_id: Option<&str>,
+    ) -> Result<Vec<Folder>> {
+        let mut wanted = self.view_folders(connection, view, label_id)?;
+        // A thread's other messages (your replies in Sent, its labels) come from these.
+        for folder in self.label_folders(connection)? {
+            if !wanted.iter().any(|f| f.name == folder.name) {
+                wanted.push(folder);
+            }
+        }
+        Ok(wanted)
+    }
+
+    /// The rows of a mailbox after `after` (`row_key`; from the top without one), enough of
+    /// them for `needed`: older messages are indexed until there are, or the folders have no
+    /// more. None older than the folders shown are all indexed back to (`horizon`): a folder
+    /// indexed further back (an archive) would otherwise page past what another (Sent) has,
+    /// and list its rows without your replies, or before rows of the other's not found yet.
+    fn listed(
+        &self,
+        connection: &mut Connection,
+        view: View,
+        label_id: Option<&str>,
+        after: Option<(i64, &str)>,
+        needed: usize,
+    ) -> Result<Vec<Summary>> {
+        if view == View::Search {
+            let rows = self.search(connection, label_id.unwrap_or_default())?;
+            return Ok(rows
+                .into_iter()
+                .filter(|row| after.is_none_or(|after| row_key(row) < after))
+                .collect());
+        }
+        let shown = self.view_folders(connection, view, label_id)?;
+        if shown.is_empty() {
+            return Ok(Vec::new());
+        }
+        let all = self.the_folders_for(connection, view, label_id)?;
+        // The folders shown before the first page. Sent and Drafts (a thread's replies) come
+        // with the first look for changes right after (`sync_watched`), or when a thread is
+        // opened (`thread`), and the other folders' labels with the feed as they are indexed:
+        // none holds up the page (each is a few round trips, a large account has dozens).
+        self.ensure_indexed(connection, &shown)?;
+        let recipient = matches!(view, View::Sent | View::Drafts);
+        let edges_now = || -> Vec<(bool, Option<i64>)> {
+            let state = self.state.lock().unwrap();
+            shown
+                .iter()
+                .map(|folder| {
+                    state
+                        .folders
+                        .get(&folder.name)
+                        .map_or((false, None), |known| (known.whole(), known.edge_ms()))
+                })
+                .collect()
+        };
+        loop {
+            let edges = edges_now();
+            let rows: Vec<Summary> = self
+                .rows(&all, recipient)
+                .into_iter()
+                .filter(|row| self.in_view(row, view, label_id, &shown))
+                .filter(|row| after.is_none_or(|after| row_key(row) < after))
+                .collect();
+            // The time of the row the page needs last, were every folder indexed that far.
+            let target = rows
+                .get(needed.saturating_sub(1))
+                .map(|row| row.timestamp_ms);
+            let rows = settled(rows, &edges);
+            if rows.len() >= needed || horizon(&edges).is_none() {
+                return Ok(rows);
+            }
+            // The folders the list waits for, each once in a pass, then the rows again: each
+            // indexes further back, or is found to have no more (whole), so the horizon moves
+            // on. Nothing moved: every one is whole, and the rows are all there are.
+            let mut more = false;
+            for at in to_extend(&edges, target) {
+                more |= self.extend_folder(connection, &shown[at])?;
+            }
+            if !progressed(more, &edges, &edges_now()) {
+                return Ok(rows);
+            }
+        }
+    }
+
+    /// `listed`, from where a page starts: the rows after it, `needed` of them when the
+    /// folders shown have that many. A cursor (`PageFrom::After`) names the last row of the
+    /// page before, so a page never repeats or skips one when the index grows meanwhile:
+    /// it grows by UID, and mail moved or imported has new UIDs and old dates, so what it
+    /// finds sorts anywhere in the list, not only past its end.
+    fn listed_from(
+        &self,
+        connection: &mut Connection,
+        view: View,
+        label_id: Option<&str>,
+        from: &PageFrom,
+        needed: usize,
+    ) -> Result<Vec<Summary>> {
+        match from {
+            PageFrom::Offset(offset) => Ok(self
+                .listed(connection, view, label_id, None, offset + needed)?
+                .into_iter()
+                .skip(*offset)
+                .collect()),
+            PageFrom::After((at, id)) => {
+                self.listed(connection, view, label_id, Some((*at, id.as_str())), needed)
+            }
+        }
+    }
+
+    fn in_view(&self, row: &Summary, view: View, label_id: Option<&str>, shown: &[Folder]) -> bool {
+        let labels: Vec<String> = shown.iter().map(Folder::label).collect();
+        let in_shown = row.labels.iter().any(|l| labels.contains(l));
+        let all_mail = shown.iter().any(|f| f.role == Role::All);
+        match view.base() {
+            View::Starred => row.starred,
+            View::AllMail => true,
+            // Gmail's Done: not in the inbox, with a message that is not only the
+            // account's own (Sent, Drafts), as Gmail's -in:inbox -in:sent -in:drafts.
+            View::Done if all_mail => gmail_done(row),
+            View::Done => in_shown,
+            view => in_shown && view.holds(&row.labels, label_id) != Some(false),
+        }
+    }
+
+    /// Search with IMAP SEARCH (`imap_criteria`) in the folders its `in:` words name, or
+    /// every folder but Trash, Spam and Drafts (`search_places`). Gmail's servers (an app
+    /// password) are asked in Gmail's own words, all of its search with them.
+    fn search(&self, connection: &mut Connection, query: &str) -> Result<Vec<Summary>> {
+        let query = Query::parse(query)?;
+        let Some(criteria) = self.criteria(&query)? else {
+            return Ok(Vec::new());
+        };
+        let folders = self.search_places(connection, &query)?;
+        // A row's labels: every folder indexed so far but Trash and Junk (Gmail's servers:
+        // its own few), and Trash and Spam too when the search looks there. None is indexed
+        // for this: a large account's folders would take minutes the first time.
+        let every = self.folders(connection)?;
+        let mut all = self.gmail_way(&every).unwrap_or_else(|| {
+            every
+                .into_iter()
+                .filter(|f| !matches!(f.role, Role::Trash | Role::Junk))
+                .collect()
+        });
+        for folder in &folders {
+            if !all.iter().any(|f| f.name == folder.name) {
+                all.push(folder.clone());
+            }
+        }
+        let (threads, matches) = self.search_folders(connection, &folders, &criteria)?;
+        self.remember_total(query.to_string(), matches);
+        Ok(self
+            .rows(&all, false)
+            .into_iter()
+            .filter(|row| threads.contains(&row.id))
+            .collect())
+    }
+
+    /// The SEARCH criteria for a search: Gmail's own servers take its search words
+    /// (`Query::gmail`), others what IMAP has of them (`imap_criteria`). `None` when
+    /// nothing IMAP can search for was typed.
+    fn criteria(&self, query: &Query) -> Result<Option<String>> {
+        if query.is_empty() {
+            return Ok(None);
+        }
+        if self.servers.is_gmail() {
+            let today = crate::query::today();
+            Ok(Some(gmail_search(
+                &query.gmail(today, crate::query::midnight),
+            )?))
+        } else {
+            imap_criteria(query, crate::query::today())
+        }
+    }
+
+    /// The folders a search looks in: those its `in:` words name (a word of several joined
+    /// by OR: any of them; several words: those all name), less those `-in:` leaves out.
+    /// Without any, every folder but Trash, Spam and Drafts, as Gmail searches (Gmail's
+    /// servers: All Mail). A name is a folder's path ("Work/Clients"), any case.
+    fn search_places(&self, connection: &mut Connection, query: &Query) -> Result<Vec<Folder>> {
+        let folders = self.folders(connection)?;
+        let gmail = self.gmail_way(&folders).is_some();
+        let hierarchy = self.hierarchy.lock().unwrap().clone();
+        let of = |place: &Place| -> Vec<Folder> {
+            let role = match place {
+                Place::Inbox => Role::Inbox,
+                Place::Sent => Role::Sent,
+                Place::Drafts => Role::Drafts,
+                Place::Trash => Role::Trash,
+                Place::Spam => Role::Junk,
+                // Gmail's: All Mail, less the inbox (in its words).
+                Place::Done if gmail => Role::All,
+                Place::Done => Role::Archive,
+                Place::Anywhere => {
+                    return folders
+                        .iter()
+                        .filter(|f| {
+                            !gmail || matches!(f.role, Role::All | Role::Trash | Role::Junk)
+                        })
+                        .cloned()
+                        .collect();
+                }
+                Place::Named(name) => {
+                    return folders
+                        .iter()
+                        .filter(|f| {
+                            f.role == Role::Label
+                                && hierarchy.path(&f.name).eq_ignore_ascii_case(name)
+                        })
+                        .cloned()
+                        .collect();
+                }
+            };
+            folders.iter().filter(|f| f.role == role).cloned().collect()
+        };
+        let mut chosen: Option<Vec<Folder>> = None;
+        let mut left_out = Vec::new();
+        for group in &query.groups {
+            match group.0.as_slice() {
+                [
+                    Term {
+                        not: true,
+                        what: What::In(place),
+                    },
+                ] => left_out.extend(of(place)),
+                terms
+                    if terms
+                        .iter()
+                        .all(|t| !t.not && matches!(t.what, What::In(_))) =>
+                {
+                    let these: Vec<Folder> = terms
+                        .iter()
+                        .filter_map(|t| match &t.what {
+                            What::In(place) => Some(of(place)),
+                            _ => None,
+                        })
+                        .flatten()
+                        .collect();
+                    chosen = Some(match chosen {
+                        None => these,
+                        Some(before) => before
+                            .into_iter()
+                            .filter(|f| these.iter().any(|t| t.name == f.name))
+                            .collect(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let mut found = match chosen {
+            Some(chosen) => chosen,
+            None => self.view_folders(connection, View::Search, None)?,
+        };
+        found.retain(|f| !left_out.iter().any(|out: &Folder| out.name == f.name));
+        found.dedup_by(|a, b| a.name == b.name);
+        Ok(found)
+    }
+
+    /// How many messages match `criteria` in the folders a search looks in, as `search`
+    /// would find them: a SELECT and a UID SEARCH a folder, on the connections the search uses,
+    /// and the number of UIDs found. Nothing is fetched or indexed. Not ESEARCH's
+    /// `RETURN (COUNT)`: the IMAP library cannot read an ESEARCH answer and gives up
+    /// before the command's end, which leaves the connection out of step.
+    fn count(&self, connection: &mut Connection, query: &Query, criteria: &str) -> Result<usize> {
+        let folders = self.search_places(connection, query)?;
+        let counts = self.each_folder(connection, &folders, |connection, folder| {
+            Ok(Self::search_uids(connection, folder, criteria)?.len())
+        })?;
+        let matches = counts.into_iter().sum();
+        self.remember_total(query.to_string(), matches);
+        Ok(matches)
+    }
+
+    /// Keeps a search's total for `search_count` (`SearchTotals`).
+    fn remember_total(&self, criteria: String, matches: usize) {
+        let mut totals = self.search_totals.lock().unwrap();
+        totals.keep(criteria, matches, Instant::now());
+    }
+
+    /// The total a recent search found for these criteria, while it is fresh.
+    fn kept_total(&self, criteria: &str) -> Option<usize> {
+        let totals = self.search_totals.lock().unwrap();
+        totals.total(criteria, Instant::now())
+    }
+
+    /// The UIDs of a folder's messages that match `criteria`: a SELECT and a UID SEARCH.
+    /// An empty folder is not searched.
+    fn search_uids(
+        connection: &mut Connection,
+        folder: &Folder,
+        criteria: &str,
+    ) -> Result<HashSet<u32>> {
+        let mailbox = Self::select(connection, &folder.name)?;
+        if mailbox.exists == 0 {
+            return Ok(HashSet::new());
+        }
+        Self::uid_search(connection, criteria)
+    }
+
+    /// The UIDs a UID SEARCH finds, with `CHARSET UTF-8`, or without it where the server
+    /// refused it (and then always without it on this connection).
+    fn uid_search(connection: &mut Connection, criteria: &str) -> Result<HashSet<u32>> {
+        if connection.no_charset {
+            return Ok(connection.session.uid_search(criteria)?);
+        }
+        match connection
+            .session
+            .uid_search(format!("CHARSET UTF-8 {criteria}"))
+        {
+            Ok(found) => Ok(found),
+            Err(_) => {
+                let found = connection.session.uid_search(criteria)?;
+                connection.no_charset = true;
+                Ok(found)
+            }
+        }
+    }
+
+    /// The threads that match `criteria` in these folders (`each_folder`), and how many
+    /// messages matched in all (every match, not only those taken).
+    fn search_folders(
+        &self,
+        connection: &mut Connection,
+        folders: &[Folder],
+        criteria: &str,
+    ) -> Result<(HashSet<String>, usize)> {
+        let found = self.each_folder(connection, folders, |connection, folder| {
+            self.search_folder(connection, folder, criteria)
+        })?;
+        let matches = found.iter().map(|(_, matches)| matches).sum();
+        let threads = found.into_iter().flat_map(|(threads, _)| threads).collect();
+        Ok((threads, matches))
+    }
+
+    /// `job` for each of these folders, side by side on up to `SEARCH_CONNECTIONS`
+    /// connections: each takes the next folder not yet done. A folder a spare connection
+    /// could not do is done again on `connection`, so what is found, and any error, is as
+    /// if one connection had done them all. The answers come in no particular order.
+    fn each_folder<T: Send>(
+        &self,
+        connection: &mut Connection,
+        folders: &[Folder],
+        job: impl Fn(&mut Connection, &Folder) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        let helpers = folders.len().min(SEARCH_CONNECTIONS).saturating_sub(1);
+        let mut results = Vec::new();
+        if helpers == 0 {
+            for folder in folders {
+                results.push(job(connection, folder)?);
+            }
+            return Ok(results);
+        }
+        let mut spares: Vec<Option<Connection>> = {
+            let mut kept = self.spares.lock().unwrap();
+            kept.retain(|(_, used)| used.elapsed() < SPARE_IDLE);
+            let mut spares: Vec<Option<Connection>> = Vec::new();
+            while spares.len() < helpers {
+                spares.push(kept.pop().map(|(spare, _)| spare));
+            }
+            spares
+        };
+        let next = AtomicUsize::new(0);
+        // Each connection's work: the folders it took, until none are left. On an error
+        // the folder it was on is handed back (with the error, for `connection`'s own).
+        let work = |connection: &mut Connection, found: &mut Vec<T>| {
+            loop {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                let Some(folder) = folders.get(at) else {
+                    return Ok(());
+                };
+                match job(connection, folder) {
+                    Ok(done) => found.push(done),
+                    Err(error) => return Err((at, error)),
+                }
+            }
+        };
+        let mut again = Vec::new();
+        let mine = std::thread::scope(|scope| {
+            let helping: Vec<_> = spares
+                .iter_mut()
+                .map(|spare| {
+                    scope.spawn(|| {
+                        let mut found = Vec::new();
+                        if spare.is_none() {
+                            // A spare that cannot be opened leaves the folders to the rest.
+                            *spare = self.open().ok();
+                        }
+                        let Some(connection) = spare.as_mut() else {
+                            return (found, None);
+                        };
+                        let failed = work(connection, &mut found).err().map(|(at, _)| at);
+                        if failed.is_some() {
+                            *spare = None;
+                        }
+                        (found, failed)
+                    })
+                })
+                .collect();
+            let mine = work(connection, &mut results);
+            for helper in helping {
+                let (found, failed) = helper.join().expect("a search thread panicked");
+                results.extend(found);
+                again.extend(failed);
+            }
+            mine
+        });
+        let now = Instant::now();
+        self.spares
+            .lock()
+            .unwrap()
+            .extend(spares.into_iter().flatten().map(|spare| (spare, now)));
+        if let Err((_, error)) = mine {
+            return Err(error);
+        }
+        again.sort_unstable();
+        for at in again {
+            results.push(job(connection, &folders[at])?);
+        }
+        Ok(results)
+    }
+
+    /// The threads of a folder's messages that match `criteria`: its newest 200 matches,
+    /// fetched for the index when it does not have them yet; and how many matched in all.
+    /// A SELECT and a SEARCH, and a FETCH only for matches the index has not seen; an
+    /// empty folder is not searched.
+    fn search_folder(
+        &self,
+        connection: &mut Connection,
+        folder: &Folder,
+        criteria: &str,
+    ) -> Result<(Vec<String>, usize)> {
+        let found = Self::search_uids(connection, folder, criteria)?;
+        let matches = found.len();
+        // Indexed first when something is found there (its index is all or nothing), and
+        // left as it is when nothing is.
+        if matches == 0 {
+            return Ok((Vec::new(), 0));
+        }
+        self.ensure_indexed(connection, std::slice::from_ref(folder))?;
+        let mut found: Vec<u32> = found.into_iter().collect();
+        found.sort_unstable();
+        let found = &found[found.len().saturating_sub(SEARCH_MATCHES)..];
+        let missing: Vec<u32> = {
+            let state = self.state.lock().unwrap();
+            let known = state.folders.get(&folder.name);
+            found
+                .iter()
+                .filter(|uid| known.is_none_or(|k| !k.messages.contains_key(uid)))
+                .copied()
+                .collect()
+        };
+        let rows = self.fetch_rows(connection, &folder.name, &missing)?;
+        let mut state = self.state.lock().unwrap();
+        let known = state.folders.entry(folder.name.clone()).or_default();
+        for (uid, entry) in rows {
+            known.messages.insert(uid, entry);
+        }
+        let threads = found
+            .iter()
+            .filter_map(|uid| known.messages.get(uid))
+            .map(|entry| entry.thread.clone())
+            .collect();
+        Ok((threads, matches))
+    }
+
+    // ---------------------------------------------------------------- changes
+
+    /// Applies label changes to every message of a thread, as Gmail does: adding a folder
+    /// label copies (or moves) the message there, taking one off removes that copy, and a
+    /// message left in no folder goes to Archive. UNREAD and STARRED are flags.
+    fn relabel_thread(&self, thread: &str, add: &[&str], remove: &[&str]) -> Result<()> {
+        self.relabel_back(thread, add, remove, None)
+    }
+
+    /// `relabel_thread`, with where each message goes back to (Restore, Not spam): a
+    /// message named in `back` (by Message-ID) goes to its own folders in place of `add`,
+    /// and only a message leaving a folder of `remove` moves at all.
+    fn relabel_back(
+        &self,
+        thread: &str,
+        add: &[&str],
+        remove: &[&str],
+        back: Option<&BTreeMap<String, Vec<String>>>,
+    ) -> Result<()> {
+        let item = Relabel {
+            thread: thread.to_string(),
+            add: add.iter().map(|l| l.to_string()).collect(),
+            remove: remove.iter().map(|l| l.to_string()).collect(),
+            back: back.cloned(),
+        };
+        self.relabel_all(std::slice::from_ref(&item))
+            .pop()
+            .expect("one result for one thread")
+    }
+
+    /// `relabel_back` for many threads at once, one result for each, in order: one hold of
+    /// the connection, every thread's copies from one look at the index, the flag stores,
+    /// moves and deletes sent grouped by folder as UID sets (`Held`), and each folder it
+    /// touched looked at again once, with one save of the index. Each thread once.
+    fn relabel_all(&self, items: &[Relabel]) -> Vec<Result<()>> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let mut touched = HashSet::new();
+        let mut planned: Vec<Result<()>> = Vec::new();
+        let sent = self.with(false, |connection| {
+            let folders = self.folders(connection)?;
+            let mut copies = self.copies_of(&folders, items.iter().map(|i| i.thread.as_str()));
+            let mut held = Held::default();
+            for item in items {
+                let copies = copies.remove(&item.thread).unwrap_or_default();
+                match self.plan_relabel(connection, &folders, &mut held, &mut touched, item, copies)
+                {
+                    // The connection is gone: nothing held goes out.
+                    Err(error) if broken(&error) => return Err(error),
+                    result => planned.push(result),
+                }
+            }
+            // A folder not indexed yet is looked at before anything goes into it: what
+            // arrives after is then indexed as new mail, all of it, rather than its newest
+            // window only (and an undo right away finds every thread).
+            let unknown: Vec<&Folder> = {
+                let state = self.state.lock().unwrap();
+                folders
+                    .iter()
+                    .filter(|f| touched.contains(&f.name) && !state.folders.contains_key(&f.name))
+                    .collect()
+            };
+            for folder in unknown {
+                self.sync_folder(connection, folder)?;
+            }
+            held.send(connection)
+        });
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        let mut results = match sent {
+            Ok(()) => planned,
+            Err(error) => {
+                let mut planned = planned.into_iter();
+                let mut errors = Errors::new(error);
+                items
+                    .iter()
+                    .map(|_| match planned.next() {
+                        Some(Err(own)) => Err(own),
+                        _ => Err(errors.next()),
+                    })
+                    .collect()
+            }
+        };
+        let changed: Vec<&str> = items
+            .iter()
+            .zip(&results)
+            .filter(|(_, result)| result.is_ok())
+            .map(|(item, _)| item.thread.as_str())
+            .collect();
+        if changed.is_empty() {
+            return results;
+        }
+        if let Err(error) = self.after_changes(&changed, &touched) {
+            let mut errors = Errors::new(error);
+            for result in results.iter_mut().filter(|r| r.is_ok()) {
+                *result = Err(errors.next());
+            }
+        }
+        results
+    }
+
+    /// What `change` does to thread `id`, as a relabel; `copies` are its copies (used, and
+    /// kept track of, for Trash and Spam). Where a thread was before going to a bin is kept
+    /// here, before the change goes out, as it was.
+    fn relabel_for(&self, id: &str, change: Change, copies: &[(Folder, u32, Entry)]) -> Relabel {
+        match change {
+            Change::Archive => Relabel::of(id, &[], &["INBOX"]),
+            Change::Unarchive => Relabel::of(id, &["INBOX"], &["ARCHIVE"]),
+            Change::Star => Relabel::of(id, &["STARRED"], &[]),
+            Change::Unstar => Relabel::of(id, &[], &["STARRED"]),
+            Change::MarkRead => Relabel::of(id, &[], &["UNREAD"]),
+            Change::MarkUnread => Relabel::of(id, &["UNREAD"], &[]),
+            Change::Trash | Change::Spam => {
+                let (to, label) = if change == Change::Trash {
+                    (Role::Trash, "TRASH")
+                } else {
+                    (Role::Junk, "SPAM")
+                };
+                // Every copy goes, the user's own in Sent and Drafts too, as on Gmail and
+                // JMAP. Where each message was is kept, to put each back; never a bin (from
+                // one to the other, it goes back to the inbox).
+                let mut remove: Vec<String> = Vec::new();
+                let mut from: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for (folder, _, entry) in copies {
+                    if folder.role == to {
+                        continue;
+                    }
+                    // Gmail's All Mail is no label: what a message there had is its own
+                    // labels (`Entry::labels`), the inbox and labels it goes back to.
+                    // One with none goes back to All Mail itself, Done.
+                    let labels: Vec<String> = if folder.role == Role::All {
+                        let own: Vec<String> = entry
+                            .labels
+                            .iter()
+                            .flatten()
+                            .filter(|l| !matches!(l.as_str(), "SENT" | "DRAFT"))
+                            .cloned()
+                            .collect();
+                        if own.is_empty() {
+                            vec![folder.label()]
+                        } else {
+                            own
+                        }
+                    } else {
+                        vec![folder.label()]
+                    };
+                    for label in labels {
+                        if folder.role != Role::All && !remove.contains(&label) {
+                            remove.push(label.clone());
+                        }
+                        if !matches!(folder.role, Role::Trash | Role::Junk) {
+                            let was = from.entry(entry.message_id.clone()).or_default();
+                            if !was.contains(&label) {
+                                was.push(label);
+                            }
+                        }
+                    }
+                }
+                {
+                    let mut state = self.state.lock().unwrap();
+                    state.origins.remove(id);
+                    // Messages trashed before, and still there, keep where they were.
+                    state
+                        .kept_from
+                        .entry(id.to_string())
+                        .or_default()
+                        .extend(from);
+                }
+                Relabel {
+                    thread: id.to_string(),
+                    add: vec![label.to_string()],
+                    remove,
+                    back: None,
+                }
+            }
+            Change::Untrash | Change::NotSpam => {
+                let label = if change == Change::Untrash {
+                    "TRASH"
+                } else {
+                    "SPAM"
+                };
+                // Each message back where it was; one with nowhere kept goes where the
+                // thread was (kept so before), or to the inbox.
+                let (back, before) = {
+                    let mut state = self.state.lock().unwrap();
+                    (state.kept_from.remove(id), state.origins.remove(id))
+                };
+                let before = before
+                    .filter(|o| !o.is_empty())
+                    .unwrap_or_else(|| vec!["INBOX".to_string()]);
+                Relabel {
+                    thread: id.to_string(),
+                    add: before,
+                    remove: vec![label.to_string()],
+                    back: Some(back.unwrap_or_default()),
+                }
+            }
+        }
+    }
+
+    /// One thread's part of `relabel_all`: what is copied now (a copy takes the flags
+    /// stored before it), and what is stored, moved or deleted, held in `held`.
+    fn plan_relabel(
+        &self,
+        connection: &mut Connection,
+        folders: &[Folder],
+        held: &mut Held,
+        touched: &mut HashSet<String>,
+        item: &Relabel,
+        copies: Vec<(Folder, u32, Entry)>,
+    ) -> Result<()> {
+        let thread = item.thread.as_str();
+        let add: Vec<&str> = item.add.iter().map(String::as_str).collect();
+        let remove: Vec<&str> = item.remove.iter().map(String::as_str).collect();
+        let (add, remove) = (add.as_slice(), remove.as_slice());
+        let back = item.back.as_ref();
+        if !is_thread_id(thread) {
+            bail!("unexpected thread id");
+        }
+        {
+            let by_label = |label: &str| folders.iter().find(|f| f.label() == label).cloned();
+            if copies.is_empty() {
+                bail!(crate::mail::Answered::gone(
+                    "That conversation is not here any more."
+                ));
+            }
+            touched.extend(copies.iter().map(|c| c.0.name.clone()));
+            touched.extend(
+                add.iter()
+                    .chain(remove)
+                    .filter_map(|l| by_label(l))
+                    .map(|f| f.name),
+            );
+            // Flags, on every copy.
+            for (label, flag, on) in [("UNREAD", "\\Seen", false), ("STARRED", "\\Flagged", true)] {
+                let set = if add.contains(&label) {
+                    Some(on)
+                } else if remove.contains(&label) {
+                    Some(!on)
+                } else {
+                    None
+                };
+                if let Some(set) = set {
+                    let sign = if set { '+' } else { '-' };
+                    for (folder, uids) in group(&copies) {
+                        held.store(&folder, &uids, format!("{sign}FLAGS.SILENT ({flag})"));
+                    }
+                }
+            }
+            // Gmail's servers: the inbox and labels are the message's labels, set with
+            // X-GM-LABELS on one copy of it. Nothing is copied or moved, and no folder is
+            // made: mail with no label left is in All Mail, which is Done. (Trash and Spam
+            // are folders there too, and go the way below.)
+            let binned = add
+                .iter()
+                .chain(remove)
+                .any(|l| matches!(*l, "TRASH" | "SPAM"));
+            if self.servers.is_gmail() && back.is_none() && !binned {
+                return self.gmail_relabel(held, folders, &copies, add, remove);
+            }
+            // Folders, message by message.
+            let mut add_folders: Vec<Folder> = add.iter().filter_map(|l| by_label(l)).collect();
+            let mut remove_folders: Vec<Folder> =
+                remove.iter().filter_map(|l| by_label(l)).collect();
+            // A message's own way back, where it has one.
+            let own_way = |message_id: &str| -> Option<Vec<Folder>> {
+                let folders: Vec<Folder> = back?
+                    .get(message_id)?
+                    .iter()
+                    .filter_map(|l| by_label(l))
+                    .collect();
+                (!folders.is_empty()).then_some(folders)
+            };
+            if let Some(back) = back {
+                touched.extend(
+                    back.values()
+                        .flatten()
+                        .filter_map(|l| by_label(l))
+                        .map(|f| f.name),
+                );
+            }
+            // A server that keeps each message in one folder: a label is a move.
+            let mut one_folder = self.folders_only();
+            let mut current: Vec<Folder> = Vec::new();
+            for copy in &copies {
+                if !current.iter().any(|f| f.name == copy.0.name) {
+                    current.push(copy.0.clone());
+                }
+            }
+            let inbox = folders.iter().find(|f| f.role == Role::Inbox);
+            if one_folder {
+                (add_folders, remove_folders) =
+                    one_folder_change(add_folders, remove_folders, &current, inbox);
+                touched.extend(
+                    add_folders
+                        .iter()
+                        .chain(&remove_folders)
+                        .map(|f| f.name.clone()),
+                );
+            }
+            // Copies that the server moved instead: seen once, known from then on.
+            let mut copy_moved = false;
+            if !add_folders.is_empty() || !remove_folders.is_empty() || back.is_some() {
+                // Made (or found) only when a message would otherwise be left nowhere.
+                let mut archive: Option<Folder> = None;
+                let mut by_message: BTreeMap<&str, Vec<&(Folder, u32, Entry)>> = BTreeMap::new();
+                for copy in &copies {
+                    by_message.entry(&copy.2.message_id).or_default().push(copy);
+                }
+                // Into the inbox (back from Done or from a snooze), as Gmail does: what was
+                // archived moves back, and the user's own messages stay in Sent rather than
+                // being copied in, unless they are all the thread has.
+                let own = |copies: &[&(Folder, u32, Entry)]| {
+                    copies
+                        .iter()
+                        .all(|c| matches!(c.0.role, Role::Sent | Role::Drafts))
+                };
+                let others = by_message.values().any(|copies| !own(copies));
+                for (message_id, copies) in &by_message {
+                    let in_folder = |f: &Folder| copies.iter().any(|c| c.0.name == f.name);
+                    let leaves = |folders: &[Folder]| {
+                        copies
+                            .iter()
+                            .any(|c| folders.iter().any(|f| f.name == c.0.name))
+                    };
+                    if back.is_some() && !leaves(&remove_folders) {
+                        // Not in the bin it comes back from: it stays where it is.
+                        continue;
+                    }
+                    // Where it was, or what the thread is given.
+                    let kept = own_way(message_id);
+                    let has_own_way = kept.is_some();
+                    let (add_here, remove_here) = match kept {
+                        Some(way) if one_folder => {
+                            let (add, remove) =
+                                one_folder_change(way, remove_folders.clone(), &current, inbox);
+                            touched.extend(add.iter().chain(&remove).map(|f| f.name.clone()));
+                            (add, remove)
+                        }
+                        Some(way) => (way, remove_folders.clone()),
+                        None => (add_folders.clone(), remove_folders.clone()),
+                    };
+                    let to_inbox = add_here.iter().any(|f| f.role == Role::Inbox);
+                    let mut targets: Vec<&Folder> = add_here
+                        .iter()
+                        .filter(|f| !in_folder(f))
+                        .filter(|f| {
+                            has_own_way || !(f.role == Role::Inbox && others && own(copies))
+                        })
+                        .collect();
+                    let leaving: Vec<&(Folder, u32, Entry)> = copies
+                        .iter()
+                        .filter(|c| {
+                            remove_here.iter().any(|f| f.name == c.0.name)
+                                || (to_inbox
+                                    && c.0.role == Role::Archive
+                                    && targets.iter().any(|f| f.role == Role::Inbox))
+                        })
+                        .copied()
+                        .collect();
+                    if targets.is_empty() && !leaving.is_empty() && leaving.len() == copies.len() {
+                        // Its last folder: it goes to Archive instead of nowhere.
+                        if archive.is_none() {
+                            let made = self.archive(connection)?;
+                            touched.insert(made.name.clone());
+                            archive = Some(made);
+                        }
+                        if let Some(archive) = &archive
+                            && !leaving.iter().any(|c| c.0.name == archive.name)
+                        {
+                            targets.push(archive);
+                        }
+                    }
+                    if one_folder {
+                        // Nothing is copied there (a copy would move it, out of Sent too):
+                        // each copy that leaves moves, to a target of its own while there
+                        // are some, then where the first went (the same mail twice in a
+                        // folder), or, with every target there already, into one of them.
+                        let rest = targets.first().map(|f| f.name.clone()).or_else(|| {
+                            add_here
+                                .iter()
+                                .find(|f| in_folder(f))
+                                .map(|f| f.name.clone())
+                        });
+                        for (n, copy) in leaving.iter().enumerate() {
+                            if let Some(to) =
+                                targets.get(n).map(|f| f.name.clone()).or(rest.clone())
+                            {
+                                held.move_to(copy, &to);
+                            }
+                        }
+                        continue;
+                    }
+                    // A move where there is one to make, copies for the rest: the copies
+                    // first, while the copy they are made from is still where it was.
+                    let moving = leaving.first().copied().zip(targets.first().copied());
+                    let source = copies[0];
+                    let mut source_moved = false;
+                    for target in targets.iter().skip(usize::from(moving.is_some())) {
+                        // Once the server is seen to keep a copy, the batch's other copies
+                        // go out together (`Held::send`), before any move or delete.
+                        if held.copies_kept || self.servers.is_gmail() {
+                            held.copy(source, &target.name);
+                            continue;
+                        }
+                        held.send_stores(connection)?;
+                        Self::select(connection, &source.0.name)?;
+                        copy_to(connection, &source.1.to_string(), &target.name)?;
+                        if !copy_moved
+                            && !connection
+                                .session
+                                .uid_search(format!("UID {}", source.1))?
+                                .contains(&source.1)
+                        {
+                            // The server moved it: it keeps each message in one folder, and
+                            // the rest of this change moves rather than copies.
+                            copy_moved = true;
+                            one_folder = true;
+                            source_moved = true;
+                            break;
+                        }
+                        held.copies_kept = true;
+                    }
+                    let gone =
+                        |copy: &(Folder, u32, Entry)| source_moved && std::ptr::eq(copy, source);
+                    if let Some((first, target)) = moving
+                        && !gone(first)
+                    {
+                        held.move_to(first, &target.name);
+                    }
+                    for copy in leaving.into_iter().skip(usize::from(moving.is_some())) {
+                        if !gone(copy) {
+                            held.delete(copy);
+                        }
+                    }
+                }
+            }
+            if copy_moved {
+                self.state.lock().unwrap().one_folder = true;
+            }
+            Ok(())
+        }
+    }
+
+    /// `relabel_back` on Gmail's servers, for the inbox and labels: `+X-GM-LABELS` and
+    /// `-X-GM-LABELS` on one copy of each message (All Mail's where it is indexed), out of
+    /// Trash and Spam. The index has the new labels at once; the folders the change touched
+    /// are looked at after (`after_change`).
+    fn gmail_relabel(
+        &self,
+        held: &mut Held,
+        folders: &[Folder],
+        copies: &[(Folder, u32, Entry)],
+        add: &[&str],
+        remove: &[&str],
+    ) -> Result<()> {
+        let named = |labels: &[&str]| -> Result<Vec<(String, String)>> {
+            let mut named = Vec::new();
+            for label in labels {
+                if let Some(name) = gmail_label_name(label, folders)? {
+                    named.push((label.to_string(), name));
+                }
+            }
+            Ok(named)
+        };
+        let (adding, removing) = (named(add)?, named(remove)?);
+        if adding.is_empty() && removing.is_empty() {
+            return Ok(());
+        }
+        let mut one: BTreeMap<&str, &(Folder, u32, Entry)> = BTreeMap::new();
+        for copy in copies
+            .iter()
+            .filter(|c| !matches!(c.0.role, Role::Trash | Role::Junk))
+        {
+            let kept = one.entry(&copy.2.message_id).or_insert(copy);
+            if copy.0.role == Role::All {
+                *kept = copy;
+            }
+        }
+        let chosen: Vec<(Folder, u32, Entry)> = one.values().map(|c| (*c).clone()).collect();
+        let list = |named: &[(String, String)]| {
+            named
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for (folder, uids) in group(&chosen) {
+            if !adding.is_empty() {
+                held.store(&folder, &uids, format!("+X-GM-LABELS ({})", list(&adding)));
+            }
+            if !removing.is_empty() {
+                held.store(
+                    &folder,
+                    &uids,
+                    format!("-X-GM-LABELS ({})", list(&removing)),
+                );
+            }
+        }
+        // The messages' labels, in every copy indexed.
+        let changed: HashSet<&str> = one.keys().copied().collect();
+        let mut state = self.state.lock().unwrap();
+        for (folder, uid, entry) in copies {
+            if !changed.contains(entry.message_id.as_str()) {
+                continue;
+            }
+            let Some(labels) = state
+                .folders
+                .get_mut(&folder.name)
+                .and_then(|known| known.messages.get_mut(uid))
+                .and_then(|entry| entry.labels.as_mut())
+            else {
+                continue;
+            };
+            labels.retain(|l| !removing.iter().any(|(id, _)| id == l));
+            for (id, _) in &adding {
+                if !labels.contains(id) {
+                    labels.push(id.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes one copy for good: \Deleted, then expunged (only it, where the server can).
+    fn delete_copy(&self, connection: &mut Connection, copy: &(Folder, u32, Entry)) -> Result<()> {
+        Self::select(connection, &copy.0.name)?;
+        let uid = copy.1.to_string();
+        connection
+            .session
+            .uid_store(&uid, "+FLAGS.SILENT (\\Deleted)")?;
+        if connection.abilities.uidplus {
+            connection.session.uid_expunge(&uid)?;
+        } else {
+            connection.session.expunge()?;
+        }
+        Ok(())
+    }
+
+    /// Drafts looked at again and the index kept, after a draft was saved or taken out: while
+    /// IDLE listens, the feed looks at Drafts only every `SLOW_SYNC`, so a draft sent or
+    /// discarded stayed in Nimbra's Drafts for up to five minutes after the server let it go.
+    fn drafts_changed(&self) {
+        let _ = self.with(true, |connection| {
+            if let Some(drafts) = self.folder(connection, Role::Drafts)? {
+                self.sync_folder(connection, &drafts)?;
+            }
+            Ok(())
+        });
+        self.save();
+    }
+
+    /// Takes the draft `id` off the server, leaving the index to `drafts_changed`.
+    fn remove_draft(&self, id: &str) -> Result<()> {
+        let (folder, validity, uid) = parse_key(id)?;
+        self.with(false, |connection| {
+            let mailbox = Self::select(connection, &folder)?;
+            if mailbox.uid_validity.is_some_and(|v| v != validity) {
+                bail!(crate::mail::Answered::gone(
+                    "That draft is not here any more."
+                ));
+            }
+            let Some(role) = self
+                .folders(connection)?
+                .into_iter()
+                .find(|f| f.name == folder)
+                .map(|f| f.role)
+            else {
+                bail!("unexpected draft id");
+            };
+            if role != Role::Drafts {
+                bail!("unexpected draft id");
+            }
+            let entry = Entry {
+                message_id: String::new(),
+                thread: String::new(),
+                from: Person::default(),
+                to: Vec::new(),
+                cc: Vec::new(),
+                subject: String::new(),
+                timestamp_ms: 0,
+                snippet: String::new(),
+                seen: true,
+                flagged: false,
+                dmarc_domain: None,
+                authenticity: Default::default(),
+                has_attachments: None,
+                labels: None,
+                preview_due: None,
+            };
+            self.delete_copy(
+                connection,
+                &(
+                    Folder {
+                        name: folder.clone(),
+                        role,
+                    },
+                    uid,
+                    entry,
+                ),
+            )
+        })?;
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// After a change: the folders it touched are looked at again, so the feed and the
+    /// rows have it, and the index is kept.
+    fn after_change(&self, thread: &str, touched: &HashSet<String>) -> Result<()> {
+        self.after_changes(&[thread], touched)
+    }
+
+    /// `after_change` for the threads of a batch: each folder looked at once, one save.
+    fn after_changes(&self, threads: &[&str], touched: &HashSet<String>) -> Result<()> {
+        self.with(true, |connection| {
+            for folder in self.folders(connection)? {
+                if touched.contains(&folder.name) {
+                    self.sync_folder(connection, &folder)?;
+                }
+            }
+            Ok(())
+        })?;
+        {
+            let mut state = self.state.lock().unwrap();
+            for thread in threads {
+                state.note(thread, Arrival::No);
+            }
+        }
+        self.save();
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- messages
+
+    /// A message's raw content, from memory or the server.
+    fn raw(&self, key: &str) -> Result<Arc<Vec<u8>>> {
+        if let Some((_, raw)) = self.raw.lock().unwrap().iter().find(|(k, _)| k == key) {
+            return Ok(raw.clone());
+        }
+        let (folder, validity, uid) = parse_key(key)?;
+        let raw = self.with_free(|connection| {
+            // The folder open already (a thread's messages are mostly in one) is not opened
+            // again: on a slow link each SELECT is a wait of its own.
+            let current = if connection.selected.as_deref() == Some(folder.as_str()) {
+                connection.validity
+            } else {
+                Self::select(connection, &folder)?.uid_validity.unwrap_or(0)
+            };
+            if current != 0 && current != validity {
+                bail!(crate::mail::Answered::gone(
+                    "That message is not here any more."
+                ));
+            }
+            let fetched = connection
+                .session
+                .uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")?;
+            body_of(&fetched, uid).ok_or_else(|| {
+                anyhow!(crate::mail::Answered::gone(
+                    "That message is not here any more."
+                ))
+            })
+        })?;
+        let raw = Arc::new(raw);
+        keep_raw(&mut self.raw.lock().unwrap(), key, raw.clone());
+        Ok(raw)
+    }
+
+    /// The files a draft already had, downloaded to be attached again.
+    fn kept_files(&self, outgoing: &Outgoing) -> Result<Vec<OutgoingFile>> {
+        outgoing
+            .kept
+            .iter()
+            .map(|att| {
+                Ok(OutgoingFile {
+                    name: att.name.clone(),
+                    mime: att.mime.clone(),
+                    bytes: Provider::download(self, &att.message_id, &att.attachment_id)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Puts a message in a folder; its key there (when the server says, or it is found).
+    fn append(
+        &self,
+        role: Role,
+        raw: &[u8],
+        message_id: &str,
+        flags: &[::imap::types::Flag<'static>],
+    ) -> Result<Option<String>> {
+        self.with(false, |connection| {
+            let Some(folder) = self.folder(connection, role)? else {
+                bail!(
+                    "This account has no {} folder.",
+                    if role == Role::Drafts {
+                        "Drafts"
+                    } else {
+                        "Sent"
+                    }
+                );
+            };
+            // The library puts the name in quotes without escaping what is in it.
+            if folder.name.contains(['"', '\\']) {
+                bail!("Nimbra cannot save into a folder whose name has quotes in it.");
+            }
+            let appended = connection
+                .session
+                .append(&folder.name, raw)
+                .flags(flags.iter().cloned())
+                .finish()?;
+            let mailbox = Self::select(connection, &folder.name)?;
+            let validity = appended.uid_validity.or(mailbox.uid_validity).unwrap_or(0);
+            let uid = appended.uids.and_then(|uids| match uids.first() {
+                Some(imap_proto::UidSetMember::Uid(uid)) => Some(*uid),
+                Some(imap_proto::UidSetMember::UidRange(range)) => Some(*range.start()),
+                None => None,
+            });
+            let uid = match uid {
+                Some(uid) => Some(uid),
+                None => find_by_message_id(connection, message_id)?,
+            };
+            Ok(uid.map(|uid| message_key(&folder.name, validity, uid)))
+        })
+    }
+
+    /// Whether Sent already has a message (servers that file what they send themselves).
+    fn in_sent(&self, message_id: &str) -> Result<bool> {
+        self.with(true, |connection| {
+            let Some(folder) = self.folder(connection, Role::Sent)? else {
+                return Ok(true);
+            };
+            Self::select(connection, &folder.name)?;
+            Ok(find_by_message_id(connection, message_id)?.is_some())
+        })
+    }
+
+    /// Who a message is from in its From header: the alias (or name) it was written from,
+    /// else the account's own address. The SMTP envelope is always the account's own
+    /// address (`deliver`): servers check that one against the sign-in.
+    fn sender(&self, outgoing: &Outgoing) -> Person {
+        outgoing.from.clone().unwrap_or_else(|| Person {
+            name: String::new(),
+            address: self.email.clone(),
+        })
+    }
+
+    /// Hands a built message to the SMTP server, then files it in Sent unless the server
+    /// did. `raw` has no Bcc header; `recipients` has everyone. A saved draft sent as it is
+    /// (`send_saved_draft`) keeps the From it was saved with.
+    fn deliver(&self, raw: &[u8], recipients: &[String], message_id: &str) -> Result<()> {
+        let send = |secret: &Secret| {
+            crate::smtp::send(
+                &self.servers.smtp,
+                &self.servers.username,
+                secret,
+                &self.email,
+                recipients,
+                raw,
+            )
+        };
+        // A refused sign-in is before anything is sent, so a renewed token can be tried.
+        let secret = self.credential.secret()?;
+        let sent = match send(&secret) {
+            Err(error)
+                if error.is::<crate::smtp::AuthFailed>() && self.credential.refused(&secret) =>
+            {
+                let secret = self.credential.secret()?;
+                send(&secret).map_err(|error| {
+                    if error.is::<crate::smtp::AuthFailed>() {
+                        self.credential.refused(&secret);
+                        token_refused("SMTP")
+                    } else {
+                        error
+                    }
+                })
+            }
+            sent => sent,
+        };
+        sent.map_err(|error| {
+            if error.is::<crate::smtp::AuthFailed>() {
+                SignedOut {
+                    account: self.account.clone(),
+                }
+                .into()
+            } else {
+                error
+            }
+        })?;
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        // Gmail files what goes through its SMTP server in Sent Mail itself.
+        if self.servers.is_gmail() {
+            return Ok(());
+        }
+        // Sent: some servers file it themselves, a few seconds later.
+        let filed = (0..SENT_LOOKS).any(|_| {
+            std::thread::sleep(SENT_LOOK_EVERY);
+            self.in_sent(message_id).unwrap_or(true)
+        });
+        if !filed {
+            let _ = self.append(Role::Sent, raw, message_id, &[::imap::types::Flag::Seen]);
+        }
+        // Indexed now: while IDLE listens, the feed looks at Sent only every `SLOW_SYNC`.
+        let _ = self.with(true, |connection| {
+            if let Some(sent) = self.folder(connection, Role::Sent)? {
+                self.sync_folder(connection, &sent)?;
+            }
+            Ok(())
+        });
+        self.save();
+        Ok(())
+    }
+
+    fn sync_watched(&self, everything: bool) -> Result<()> {
+        self.with(true, |connection| {
+            let folders = self.folders(connection)?;
+            // Taken before the inbox is looked at: a change announced during the look is
+            // looked at next time.
+            let heard = self.watch.heard();
+            let quiet = heard.is_some() && *self.inbox_heard.lock().unwrap() == heard;
+            for folder in &folders {
+                let (indexed, due) = {
+                    let state = self.state.lock().unwrap();
+                    match state.folders.get(&folder.name) {
+                        Some(known) => (true, looked_long_ago(known.synced, now_secs())),
+                        None => (false, false),
+                    }
+                };
+                let look = Look {
+                    role: folder.role,
+                    indexed,
+                    due,
+                    everything,
+                    listening: heard.is_some(),
+                    quiet,
+                };
+                // Watched for filed mail: looked at when new mail came (its UIDNEXT moved).
+                let wanted = look.wanted()
+                    || (indexed
+                        && self.elsewhere.load(std::sync::atomic::Ordering::Relaxed)
+                        && self.files_mail(folder)
+                        && self.mail_came(connection, folder));
+                if wanted {
+                    self.sync_folder(connection, folder)?;
+                    if folder.role == Role::Inbox {
+                        *self.inbox_heard.lock().unwrap() = heard;
+                    }
+                }
+            }
+            // The inbox's first look took its newest `FIRST`: the rest up to `WINDOW`
+            // come now, `MORE` a look, so a scroll down finds them here.
+            if let Some(inbox) = folders.iter().find(|f| f.role == Role::Inbox) {
+                let short = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .folders
+                    .get(&inbox.name)
+                    .is_some_and(|known| !known.complete && known.messages.len() < WINDOW);
+                if short {
+                    self.extend_folder(connection, inbox)?;
+                }
+            }
+            // The folders a first page did not wait for: some each look, in the order the
+            // server lists them, until all are. Gmail's All Mail last: it is only needed for
+            // Done, Starred and search, which index it themselves when opened.
+            let began = Instant::now();
+            let mut waiting = self.label_folders(connection)?;
+            waiting.sort_by_key(|folder| folder.role == Role::All);
+            for folder in waiting {
+                let indexed = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .folders
+                    .contains_key(&folder.name);
+                if indexed {
+                    continue;
+                }
+                if began.elapsed() >= FILL_FOR {
+                    break;
+                }
+                self.sync_folder(connection, &folder)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Provider for Client {
+    fn profile(&self) -> Result<(String, String)> {
+        self.with(true, |connection| {
+            self.folders(connection)?;
+            Ok(())
+        })?;
+        Ok((
+            self.email.clone(),
+            self.state.lock().unwrap().seq.to_string(),
+        ))
+    }
+
+    /// A Microsoft account's own photo in Microsoft Graph (`graph::my_photo`); an account
+    /// that signs in with a password has none Nimbra can see. Blocking (network).
+    fn profile_photo(&self) -> Result<crate::mail::Photo> {
+        match &self.credential {
+            Credential::Microsoft(tokens) => crate::graph::my_photo(tokens.as_ref()),
+            Credential::Password(_) => Ok(crate::mail::Photo::NoPhoto),
+        }
+    }
+
+    fn writes(&self) -> u64 {
+        self.writes.load(Ordering::Relaxed)
+    }
+
+    fn forget_rows(&self) {
+        *self.state.lock().unwrap() = State::default();
+        self.raw.lock().unwrap().clear();
+    }
+
+    fn keep_rows_in(&self, store: &Arc<Store>) {
+        if let Some(mut saved) = store.load::<State>(INDEX) {
+            // Gmail's servers, indexed before messages said their labels (X-GM-LABELS):
+            // indexed afresh, so rows have their labels without every label's folder.
+            let unlabelled = saved
+                .folders
+                .values()
+                .flat_map(|known| known.messages.values())
+                .all(|entry| entry.labels.is_none());
+            if self.servers.is_gmail() && unlabelled && !saved.folders.is_empty() {
+                saved.format = 0;
+            }
+            if self.watch.known().is_none() {
+                self.watch.keep_known(saved.known.clone());
+            }
+            let mut state = self.state.lock().unwrap();
+            if state.folders.is_empty() {
+                *state = State::taken_up(saved);
+            }
+        }
+        *self.store.lock().unwrap() = Some(store.clone());
+    }
+
+    fn history(&self, start: &str) -> Result<Changes> {
+        let start: u64 = start.parse().map_err(|_| anyhow!(HistoryExpired))?;
+        {
+            let state = self.state.lock().unwrap();
+            if start < state.floor() || start > state.seq {
+                return Err(HistoryExpired.into());
+            }
+        }
+        self.sync_watched(false)?;
+        self.fill_previews();
+        self.save();
+        let state = self.state.lock().unwrap();
+        let mut changes = Changes {
+            latest: state.seq.to_string(),
+            ..Default::default()
+        };
+        for (seq, thread, arrival) in &state.log {
+            if *seq <= start {
+                continue;
+            }
+            if !changes.threads.contains(thread) {
+                changes.threads.push(thread.clone());
+            }
+            let list = match arrival {
+                Arrival::No => continue,
+                Arrival::Inbox => &mut changes.new_unread_inbox,
+                Arrival::Elsewhere => &mut changes.new_unread_elsewhere,
+            };
+            if !list.contains(thread) {
+                list.push(thread.clone());
+            }
+        }
+        // Once: new in the inbox too, it is the inbox's.
+        let inbox = &changes.new_unread_inbox;
+        changes.new_unread_elsewhere.retain(|t| !inbox.contains(t));
+        Ok(changes)
+    }
+
+    /// Starts the IDLE thread the first time, where the server can IDLE (as the main
+    /// connection found: before it is open, nothing is known and this returns at once).
+    /// Each look asks the user's own folders for new mail too (STATUS UIDNEXT), while on.
+    fn watch_elsewhere(&self, on: bool) {
+        self.elsewhere
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn wait_for_change(&self, timeout: Duration) -> bool {
+        let mut state = self.watch.state.lock().unwrap();
+        if state.can_idle != Some(true) || state.off || state.stop {
+            return false;
+        }
+        if !state.started {
+            state.started = true;
+            let watch = self.watch.clone();
+            let servers = self.servers.clone();
+            let credential = self.credential.clone();
+            let spawned = std::thread::Builder::new()
+                .name("nimbra-imap-idle".into())
+                .spawn(move || idle_inbox(&watch, &servers, &credential));
+            if spawned.is_err() {
+                state.off = true;
+                return false;
+            }
+        }
+        let (mut state, _) = self
+            .watch
+            .wake
+            .wait_timeout_while(state, timeout, |s| {
+                s.announced == s.seen && !s.off && !s.stop
+            })
+            .unwrap();
+        let changed = state.announced != state.seen;
+        state.seen = state.announced;
+        changed
+    }
+
+    fn threads_page(
+        &self,
+        view: View,
+        label_id: Option<&str>,
+        limit: usize,
+        page: Option<&str>,
+    ) -> Result<(Vec<Summary>, Option<String>)> {
+        let from = match page {
+            Some(page) => PageFrom::parse(page)?,
+            None => PageFrom::Offset(0),
+        };
+        let rows = self.with(true, |connection| {
+            if from == PageFrom::Offset(0) && view != View::Search {
+                // A first page is a fresh look: what is shown is synced now.
+                for folder in self.view_folders(connection, view, label_id)? {
+                    self.sync_folder(connection, &folder)?;
+                }
+            }
+            self.listed_from(connection, view, label_id, &from, limit + 1)
+        })?;
+        self.save();
+        let page: Vec<Summary> = rows.iter().take(limit).cloned().collect();
+        let next = (rows.len() > limit)
+            .then(|| page.last().map(PageFrom::after))
+            .flatten();
+        Ok((page, next))
+    }
+
+    /// The messages (not conversations) that match, so not exact as conversations. Right
+    /// after the same search (within `SEARCH_TOTAL_FRESH`), the total it found, with no
+    /// command sent; otherwise counted by SEARCH alone in the folders a search looks in.
+    /// An empty query, or one with nothing IMAP can search for, finds nothing: exactly 0,
+    /// with no command sent.
+    fn search_count(&self, query: &str) -> Result<Option<SearchCount>> {
+        if query.trim().is_empty() {
+            return Ok(Some(SearchCount::NONE));
+        }
+        let query = Query::parse(query)?;
+        let Some(criteria) = self.criteria(&query)? else {
+            return Ok(Some(SearchCount::NONE));
+        };
+        let results = match self.kept_total(&query.to_string()) {
+            Some(total) => total,
+            None => self.with(true, |connection| self.count(connection, &query, &criteria))?,
+        };
+        Ok(Some(SearchCount {
+            results,
+            exact: false,
+        }))
+    }
+
+    fn page_after(
+        &self,
+        view: View,
+        label_id: Option<&str>,
+        count: usize,
+    ) -> Result<Option<String>> {
+        let rows = self.with(true, |connection| {
+            self.listed(connection, view, label_id, None, count + 1)
+        })?;
+        Ok((rows.len() > count).then(|| PageFrom::after(&rows[count - 1])))
+    }
+
+    /// The newest messages of Sent or the inbox, a page at a time, older than the UID in
+    /// `page`. Only their From, To, Cc and Date, read without marking anything read.
+    fn people_page(&self, sent: bool, page: Option<&str>) -> Result<(Vec<Met>, Option<String>)> {
+        let below: u32 = match page {
+            Some(page) => page.parse().context("unexpected page token")?,
+            None => u32::MAX,
+        };
+        self.with(true, |connection| {
+            let role = if sent { Role::Sent } else { Role::Inbox };
+            let Some(folder) = self.folder(connection, role)? else {
+                return Ok((Vec::new(), None));
+            };
+            let mailbox = Self::select(connection, &folder.name)?;
+            // Newest first, a page at a time, by position (`newest_uids`).
+            let (mut uids, whole) = if below == u32::MAX {
+                newest_uids(&mut connection.session, mailbox.exists, 0, PEOPLE_PAGE)?
+            } else {
+                uids_before(&mut connection.session, below, PEOPLE_PAGE)?
+            };
+            uids.reverse();
+            let more = !whole && !uids.is_empty();
+            let mut people = Vec::new();
+            let take = &mut |_, fetched: &::imap::types::Fetches| {
+                for fetch in fetched.iter() {
+                    let Some(headers) = fetch.header().and_then(crate::mime::headers) else {
+                        continue;
+                    };
+                    let timestamp_ms = crate::mail::shown_time(
+                        Some(headers.timestamp_ms),
+                        fetch.internal_date().map_or(0, |d| d.timestamp_millis()),
+                    );
+                    people.push(Met {
+                        from: headers.from,
+                        to: headers.to,
+                        cc: headers.cc,
+                        timestamp_ms,
+                        sent,
+                    });
+                }
+            };
+            self.fetch_readable(connection, &folder.name, &uids, PEOPLE_FETCH, None, take)?;
+            let next = uids.last().filter(|_| more).map(u32::to_string);
+            Ok((people, next))
+        })
+    }
+
+    fn summary(&self, id: &str, recipient: bool) -> Result<Summary> {
+        if !is_thread_id(id) {
+            bail!("unexpected thread id");
+        }
+        let folders = self.known_folders()?;
+        let copies = self.copies_in(&folders, id);
+        if copies.is_empty() {
+            bail!(crate::mail::Answered::gone(
+                "That conversation is not here any more."
+            ));
+        }
+        let copies: Vec<(&Folder, &Entry)> = copies.iter().map(|(f, _, e)| (f, e)).collect();
+        Ok(summary(id, &copies, recipient))
+    }
+
+    /// From the index in one pass over it, rather than one pass a thread: the change feed
+    /// asks for every thread it names at once. No command, once the folders are known.
+    fn summaries(&self, ids: &[String], recipient: bool) -> Result<Vec<Option<Summary>>> {
+        let folders = self.known_folders()?;
+        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let state = self.state.lock().unwrap();
+        let mut copies: HashMap<&str, Vec<(&Folder, &Entry)>> = HashMap::new();
+        for folder in &folders {
+            if let Some(known) = state.folders.get(&folder.name) {
+                for entry in known.messages.values() {
+                    if wanted.contains(entry.thread.as_str()) {
+                        copies
+                            .entry(&entry.thread)
+                            .or_default()
+                            .push((folder, entry));
+                    }
+                }
+            }
+        }
+        Ok(ids
+            .iter()
+            .map(|id| {
+                copies
+                    .get(id.as_str())
+                    .map(|copies| summary(id, copies, recipient))
+            })
+            .collect())
+    }
+
+    fn thread(&self, id: &str) -> Result<Vec<Message>> {
+        if !is_thread_id(id) {
+            bail!("unexpected thread id");
+        }
+        let (copies, found) = self.with_free(|connection| {
+            // A thread's replies are in Sent and Drafts, which the first page did not wait
+            // for: indexed now when the feed has not yet.
+            let folders = self.folders(connection)?;
+            let replies: Vec<Folder> = first_folders(&[], &folders);
+            self.ensure_indexed(connection, &replies)?;
+            let copies = self.copies_in(&folders, id);
+            // An old thread's replies may be older than Sent and Drafts are indexed back to.
+            let searches =
+                searches_replies(self.gmail_way(&folders).is_some(), crate::quota::current());
+            if searches && self.older_replies(connection, &replies, id, &copies)? {
+                return Ok((self.copies_in(&folders, id), true));
+            }
+            Ok((copies, false))
+        })?;
+        if found {
+            self.save();
+        }
+        // The account's own copies: any copy of them is in Sent or Drafts (Gmail's
+        // `[Gmail]/Sent Mail` too, as a message is in every mailbox it is labelled with).
+        let own: HashSet<String> = copies
+            .iter()
+            .filter(|(folder, ..)| matches!(folder.role, Role::Sent | Role::Drafts))
+            .map(|(_, _, entry)| entry.message_id.clone())
+            .collect();
+        // Whether each message that arrived (a copy outside Sent and Drafts, as mail to
+        // oneself has) was read: any of those copies seen, as `summary` has it.
+        let mut read: HashMap<String, bool> = HashMap::new();
+        for (folder, _, entry) in &copies {
+            if !matches!(folder.role, Role::Sent | Role::Drafts) {
+                *read.entry(entry.message_id.clone()).or_default() |= entry.seen;
+            }
+        }
+        // Where each message is set aside: Trash when every copy of it is there, Spam when
+        // each is in Trash or Junk with Junk among them (`mail::Message::bin`).
+        let mut bins: HashMap<String, Vec<Role>> = HashMap::new();
+        for (folder, _, entry) in &copies {
+            bins.entry(entry.message_id.clone())
+                .or_default()
+                .push(folder.role);
+        }
+        let bin_of = |message_id: &str| {
+            let roles = bins.get(message_id)?;
+            if roles.iter().any(|r| !matches!(r, Role::Trash | Role::Junk)) {
+                None
+            } else if roles.contains(&Role::Junk) {
+                Some(crate::mail::Bin::Spam)
+            } else {
+                Some(crate::mail::Bin::Trash)
+            }
+        };
+        // One copy of each message: not the one in Trash when there is another.
+        let mut chosen: BTreeMap<String, (Folder, u32, Entry)> = BTreeMap::new();
+        for copy in copies {
+            let better = chosen
+                .get(&copy.2.message_id)
+                .is_none_or(|kept| kept.0.role == Role::Trash && copy.0.role != Role::Trash);
+            if better {
+                chosen.insert(copy.2.message_id.clone(), copy);
+            }
+        }
+        let mut messages = Vec::new();
+        for (folder, uid, entry) in chosen.into_values() {
+            let validity = self
+                .state
+                .lock()
+                .unwrap()
+                .folders
+                .get(&folder.name)
+                .map_or(0, |k| k.uid_validity);
+            let key = message_key(&folder.name, validity, uid);
+            let raw = self.raw(&key)?;
+            if let Some(mut message) = crate::mime::message(&raw, &key, &self.receiver()) {
+                if message.timestamp_ms == 0 {
+                    message.timestamp_ms = entry.timestamp_ms;
+                }
+                message.own_copy = own.contains(&entry.message_id);
+                message.unread = read.get(&entry.message_id) == Some(&false);
+                message.bin = bin_of(&entry.message_id);
+                messages.push(message);
+            }
+        }
+        messages.sort_by_key(|m| m.timestamp_ms);
+        Ok(messages)
+    }
+
+    fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
+        let raw = self.raw(message_id)?;
+        if attachment_id == crate::mail::ORIGINAL {
+            return Ok(raw.to_vec());
+        }
+        crate::mime::attachment(&raw, attachment_id)
+            .ok_or_else(|| anyhow!("That attachment is not in the message any more."))
+    }
+
+    fn change(&self, id: &str, change: Change) -> Result<()> {
+        self.change_many(&[id.to_string()], change)
+            .pop()
+            .expect("one result for one thread")
+    }
+
+    fn change_many(&self, ids: &[String], change: Change) -> Vec<Result<()>> {
+        let copies = if matches!(change, Change::Trash | Change::Spam) {
+            let looked = self.with(true, |connection| {
+                let folders = self.folders(connection)?;
+                Ok(self.copies_of(&folders, ids.iter().map(String::as_str)))
+            });
+            match looked {
+                Ok(copies) => copies,
+                Err(error) => {
+                    let mut errors = Errors::new(error);
+                    return ids.iter().map(|_| Err(errors.next())).collect();
+                }
+            }
+        } else {
+            HashMap::new()
+        };
+        let items: Vec<Relabel> = ids
+            .iter()
+            .map(|id| self.relabel_for(id, change, copies.get(id).map_or(&[], Vec::as_slice)))
+            .collect();
+        self.relabel_all(&items)
+    }
+
+    fn draft_for_thread(&self, thread_id: &str) -> Result<Draft> {
+        if !is_thread_id(thread_id) {
+            bail!("unexpected thread id");
+        }
+        let copies = self.with(true, |connection| {
+            if let Some(drafts) = self.folder(connection, Role::Drafts)? {
+                self.sync_folder(connection, &drafts)?;
+            }
+            self.copies(connection, thread_id)
+        })?;
+        let (folder, uid, _) = copies
+            .into_iter()
+            .filter(|c| c.0.role == Role::Drafts)
+            .max_by_key(|c| c.2.timestamp_ms)
+            .ok_or_else(|| {
+                anyhow!(crate::mail::Answered::gone(
+                    "That draft is not here any more."
+                ))
+            })?;
+        let validity = self
+            .state
+            .lock()
+            .unwrap()
+            .folders
+            .get(&folder.name)
+            .map_or(0, |k| k.uid_validity);
+        let key = message_key(&folder.name, validity, uid);
+        let raw = self.raw(&key)?;
+        crate::mime::draft(&raw, &key, &key, thread_id)
+            .ok_or_else(|| anyhow!("That draft could not be read."))
+    }
+
+    fn draft(&self, id: &str) -> Result<Draft> {
+        let (folder, _, uid) = parse_key(id)?;
+        let thread = self.with(true, |connection| {
+            let drafts = self.folder(connection, Role::Drafts)?;
+            if drafts.as_ref().is_none_or(|d| d.name != folder) {
+                bail!("unexpected draft id");
+            }
+            Ok(self.thread_of(&folder, uid))
+        })?;
+        let raw = self.raw(id).map_err(|error| {
+            if crate::mail::is_gone(&error) {
+                DraftGone.into()
+            } else {
+                error
+            }
+        })?;
+        crate::mime::draft(&raw, id, id, thread.as_deref().unwrap_or_default())
+            .ok_or_else(|| anyhow!("That draft could not be read."))
+    }
+
+    fn save_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
+        let extra = self.kept_files(outgoing)?;
+        let from = self.sender(outgoing);
+        let message_id = crate::mail::new_message_id(&from.address)?;
+        let raw = outgoing.to_rfc822_from(&from, &message_id, true, &extra)?;
+        let key = self
+            .append(
+                Role::Drafts,
+                &raw,
+                &message_id,
+                &[::imap::types::Flag::Draft, ::imap::types::Flag::Seen],
+            )?
+            .ok_or_else(|| anyhow!("The draft was saved, but the server did not say where."))?;
+        if let Some(old) = id {
+            let _ = self.remove_draft(old);
+        }
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.drafts_changed();
+        let thread_id = parse_key(&key)
+            .ok()
+            .and_then(|(folder, _, uid)| self.thread_of(&folder, uid))
+            .unwrap_or_default();
+        Ok(SavedDraft {
+            id: key,
+            message_id,
+            thread_id,
+        })
+    }
+
+    fn send_draft(&self, id: &str, outgoing: &Outgoing) -> Result<()> {
+        self.send_message(outgoing)?;
+        if let Err(error) = self.delete_draft(id)
+            && !crate::mail::is_gone(&error)
+        {
+            eprintln!("nimbra: a sent message's draft was left in Drafts");
+        }
+        Ok(())
+    }
+
+    fn keep_as_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
+        self.save_draft(id, outgoing)
+    }
+
+    fn send_saved_draft(&self, id: &str) -> Result<()> {
+        let raw = self.raw(id).map_err(crate::mail::before_sending)?;
+        let draft = crate::mime::draft(&raw, id, id, "")
+            .ok_or_else(|| anyhow!("That draft could not be read."))
+            .map_err(crate::mail::before_sending)?;
+        let mut recipients = Vec::new();
+        for list in [&draft.to, &draft.cc, &draft.bcc] {
+            recipients.extend(crate::mail::addresses(list).map_err(crate::mail::before_sending)?);
+        }
+        let message_id = header_message_id(&raw)
+            .map_or_else(|| crate::mail::new_message_id(&self.email), Ok)
+            .map_err(crate::mail::before_sending)?;
+        let sent = crate::mail::without_bcc(&raw);
+        self.deliver(&sent, &recipients, &message_id)?;
+        if let Err(error) = self.delete_draft(id)
+            && !crate::mail::is_gone(&error)
+        {
+            eprintln!("nimbra: a sent message's draft was left in Drafts");
+        }
+        Ok(())
+    }
+
+    fn delete_draft(&self, id: &str) -> Result<()> {
+        self.remove_draft(id)?;
+        self.drafts_changed();
+        Ok(())
+    }
+
+    fn send_message(&self, outgoing: &Outgoing) -> Result<()> {
+        let (to, cc, bcc) = outgoing.recipients().map_err(crate::mail::before_sending)?;
+        let extra = self
+            .kept_files(outgoing)
+            .map_err(crate::mail::before_sending)?;
+        let from = self.sender(outgoing);
+        let message_id = crate::mail::new_message_id(&from.address)?;
+        let raw = outgoing
+            .to_rfc822_from(&from, &message_id, false, &extra)
+            .map_err(crate::mail::before_sending)?;
+        let recipients: Vec<String> = to.into_iter().chain(cc).chain(bcc).collect();
+        self.deliver(&raw, &recipients, &message_id)
+    }
+
+    fn empty_bin(&self, bin: crate::mail::Bin) -> Result<usize> {
+        let role = match bin {
+            crate::mail::Bin::Trash => Role::Trash,
+            crate::mail::Bin::Spam => Role::Junk,
+        };
+        let (deleted, emptied) = self.with(false, |connection| {
+            let mut deleted = 0;
+            let mut emptied = Vec::new();
+            for folder in self
+                .folders(connection)?
+                .into_iter()
+                .filter(|f| f.role == role)
+            {
+                let mailbox = Self::select(connection, &folder.name)?;
+                if mailbox.exists > 0 {
+                    connection
+                        .session
+                        .store("1:*", "+FLAGS.SILENT (\\Deleted)")?;
+                    connection.session.expunge()?;
+                    deleted += mailbox.exists as usize;
+                }
+                emptied.push(folder);
+            }
+            Ok((deleted, emptied))
+        })?;
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        // Read again, so the feed and the rows have it.
+        self.with(true, |connection| {
+            for folder in &emptied {
+                self.sync_folder(connection, folder)?;
+            }
+            Ok(())
+        })?;
+        self.save();
+        Ok(deleted)
+    }
+
+    fn delete_thread(&self, id: &str) -> Result<()> {
+        if !is_thread_id(id) {
+            bail!("unexpected thread id");
+        }
+        let mut touched = HashSet::new();
+        self.with(false, |connection| {
+            for copy in self.copies(connection, id)? {
+                self.delete_copy(connection, &copy)?;
+                touched.insert(copy.0.name.clone());
+            }
+            Ok(())
+        })?;
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.after_change(id, &touched)
+    }
+
+    fn labels(&self) -> Result<Vec<Label>> {
+        let folders = self.with(true, |connection| {
+            *self.folders.lock().unwrap() = None;
+            self.folders(connection)
+        })?;
+        let hierarchy = self.hierarchy.lock().unwrap().clone();
+        let mut labels: Vec<Label> = folders
+            .into_iter()
+            .filter(|f| f.role == Role::Label)
+            .map(|f| Label {
+                id: label_id(&f.name),
+                name: hierarchy.path(&f.name),
+                color: None,
+            })
+            .collect();
+        crate::listing::sort_labels(&mut labels);
+        Ok(labels)
+    }
+
+    fn folders_only(&self) -> bool {
+        // Gmail keeps a message in every folder of its labels, whatever a copy to its
+        // Trash (which takes it out of every label) once seemed to say.
+        self.servers.imap.is_zoho()
+            || (!self.servers.is_gmail() && self.state.lock().unwrap().one_folder)
+    }
+
+    /// A new folder, by its path ("Parent/Child" makes it inside Parent, which the server
+    /// makes too when it is not there).
+    fn create_label(&self, name: &str) -> Result<Label> {
+        let encoded = self.with(false, |connection| {
+            self.folders(connection)?;
+            let encoded = self.hierarchy.lock().unwrap().folder(name)?;
+            connection.session.create(&encoded)?;
+            *self.folders.lock().unwrap() = None;
+            Ok(encoded)
+        })?;
+        Ok(Label {
+            id: label_id(&encoded),
+            name: label_path(name)?.join("/"),
+            color: None,
+        })
+    }
+
+    /// Renames a folder by its path: a new path moves it inside another folder, or back to
+    /// the top. The server moves the folders inside it along (RFC 3501's RENAME), and what is
+    /// known of each goes with it.
+    fn rename_label(&self, id: &str, name: &str) -> Result<()> {
+        let from = folder_of_label(id)?;
+        let (to, separator) = self.with(false, |connection| {
+            self.folders(connection)?;
+            let hierarchy = self.hierarchy.lock().unwrap().clone();
+            let to = hierarchy.folder(name)?;
+            if to != from && to.starts_with(&format!("{from}{}", hierarchy.separator)) {
+                bail!("A folder cannot go inside itself.");
+            }
+            connection.selected = None;
+            connection.session.rename(&from, &to)?;
+            *self.folders.lock().unwrap() = None;
+            Ok((to, hierarchy.separator))
+        })?;
+        let mut state = self.state.lock().unwrap();
+        let inside = format!("{from}{separator}");
+        let moved: Vec<String> = state
+            .folders
+            .keys()
+            .filter(|name| **name == from || name.starts_with(&inside))
+            .cloned()
+            .collect();
+        for old in moved {
+            if let Some(known) = state.folders.remove(&old) {
+                state
+                    .folders
+                    .insert(format!("{to}{}", &old[from.len()..]), known);
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_label(&self, id: &str) -> Result<()> {
+        let folder = folder_of_label(id)?;
+        self.with(false, |connection| {
+            let role = self
+                .folders(connection)?
+                .into_iter()
+                .find(|f| f.name == folder)
+                .map(|f| f.role);
+            match role {
+                Some(Role::Label) => {}
+                Some(_) => bail!("That folder is one the account needs."),
+                None => bail!(crate::mail::Answered::gone(
+                    "That folder is not here any more."
+                )),
+            }
+            if connection.selected.as_deref() == Some(folder.as_str()) {
+                let _ = connection.session.close();
+                connection.selected = None;
+            }
+            connection.session.delete(&folder)?;
+            *self.folders.lock().unwrap() = None;
+            Ok(())
+        })?;
+        self.state.lock().unwrap().folders.remove(&folder);
+        self.save();
+        Ok(())
+    }
+
+    fn add_label(&self, id: &str, label_id: &str) -> Result<()> {
+        self.relabel_thread(id, &[label_id], &[])
+    }
+
+    fn remove_label(&self, id: &str, label_id: &str) -> Result<()> {
+        self.relabel_thread(id, &[], &[label_id])
+    }
+
+    fn relabel(&self, id: &str, add: &[&str], remove: &[&str]) -> Result<()> {
+        self.relabel_thread(id, add, remove)
+    }
+
+    fn relabel_many(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Vec<Result<()>> {
+        let items: Vec<Relabel> = ids.iter().map(|id| Relabel::of(id, add, remove)).collect();
+        self.relabel_all(&items)
+    }
+
+    /// Each folder's STATUS (MESSAGES UNSEEN), one folder at a time (`folder_by_folder`):
+    /// a request someone is waiting for goes between two.
+    fn counts(&self, label_ids: &[String]) -> HashMap<String, (u32, u32)> {
+        let Ok(folders) = self.with(true, |connection| self.folders(connection)) else {
+            return HashMap::new();
+        };
+        let asked: Vec<(&String, &Folder)> = label_ids
+            .iter()
+            .filter_map(|id| Some((id, folders.iter().find(|f| &f.label() == id)?)))
+            .collect();
+        let mut counts = HashMap::new();
+        self.folder_by_folder(
+            asked.iter().map(|(_, folder)| *folder),
+            "(MESSAGES UNSEEN)",
+            |folder, status| {
+                let Some((id, _)) = asked.iter().find(|(_, f)| f.name == folder.name) else {
+                    return;
+                };
+                let counted = match status.unseen.unwrap_or(0) {
+                    _ if folder.role == Role::Drafts => (0, status.exists),
+                    0 => (0, 0),
+                    unseen => (
+                        unread_threads(
+                            self.state.lock().unwrap().folders.get(&folder.name),
+                            unseen,
+                        ),
+                        0,
+                    ),
+                };
+                counts.insert((*id).clone(), counted);
+            },
+        );
+        self.clock.counted(counts.keys());
+        counts
+    }
+
+    fn count_clock(&self) -> Option<&crate::listing::CountClock> {
+        Some(&self.clock)
+    }
+
+    /// The user's own folders' unread (STATUS UNSEEN, as threads where they are indexed):
+    /// a message is in one folder, so none is counted twice. The inbox, Sent, Drafts, Trash,
+    /// Junk and Archive are not the user's own, and Blocked's mail is put away. On Gmail's
+    /// servers a message is in the folder of each of its labels, so there it is one search
+    /// of All Mail instead; without All Mail (unticked in Gmail's "Show in IMAP"), the same
+    /// search in each label's folder (`gmail_elsewhere_by_folder`). One folder at a time:
+    /// a request someone is waiting for goes between two.
+    fn unread_elsewhere(&self) -> Result<u32> {
+        let (folders, hierarchy) = self.with(true, |connection| {
+            Ok((
+                self.folders(connection)?,
+                self.hierarchy.lock().unwrap().clone(),
+            ))
+        })?;
+        let own = own_folders(&folders, &hierarchy);
+        if self.servers.is_gmail() {
+            let blocked: Vec<String> = folders
+                .iter()
+                .filter(|f| f.role == Role::Label)
+                .map(|f| hierarchy.path(&f.name))
+                .filter(|name| crate::blocking::is_label(name))
+                .collect();
+            let query = crate::gmail::elsewhere_query(blocked.iter().map(String::as_str));
+            let criteria = gmail_search(&query)?;
+            if let Some(all) = folders.iter().find(|f| f.role == Role::All) {
+                return self.with(true, |connection| {
+                    let uids = Self::search_uids(connection, all, &criteria)?;
+                    Ok(threads_of(&uids, |uid| self.thread_of(&all.name, uid)))
+                });
+            }
+            if !self
+                .no_all_mail_said
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                eprintln!(
+                    "nimbra: All Mail not shown in IMAP; counting each label's folder instead"
+                );
+            }
+            // Every label's folder is selected and searched: only when due, else the last.
+            let (now, seq) = (Instant::now(), self.state.lock().unwrap().seq);
+            let kept =
+                self.elsewhere_kept
+                    .lock()
+                    .unwrap()
+                    .fresh(now, seq, crate::listing::COUNT_EVERY);
+            if let Some(unread) = kept {
+                return Ok(unread);
+            }
+            let unread = self.gmail_elsewhere_by_folder(&own, &criteria)?;
+            self.elsewhere_kept.lock().unwrap().keep(now, seq, unread);
+            return Ok(unread);
+        }
+        let mut unread = 0u32;
+        self.folder_by_folder(own.iter().copied(), "(UNSEEN)", |folder, status| {
+            let unseen = status.unseen.unwrap_or(0);
+            if unseen > 0 {
+                let threads =
+                    unread_threads(self.state.lock().unwrap().folders.get(&folder.name), unseen);
+                unread = unread.saturating_add(threads);
+            }
+        });
+        Ok(unread)
+    }
+}
+
+impl Client {
+    /// STATUS `items` of each of `folders`, handed to `found` as it comes: each folder's on
+    /// the connection on its own (`with`), so a request someone is waiting for (the next
+    /// page, a change) goes between two folders rather than after all of them; opening a
+    /// message does not wait at all (`with_free`). A folder whose STATUS fails is left out;
+    /// a connection that fails stops it (what was found stays).
+    fn folder_by_folder<'a>(
+        &self,
+        folders: impl IntoIterator<Item = &'a Folder>,
+        items: &str,
+        mut found: impl FnMut(&Folder, &::imap::types::Mailbox),
+    ) {
+        for folder in folders {
+            let status = self.with(true, |connection| {
+                if connection.selected.as_deref() == Some(folder.name.as_str()) {
+                    // STATUS is not for the selected folder (RFC 3501).
+                    connection.selected = None;
+                    let _ = connection.session.close();
+                }
+                match connection.session.status(&folder.name, items) {
+                    Ok(status) => Ok(Some(status)),
+                    Err(error) => {
+                        let error = anyhow::Error::new(error);
+                        if broken(&error) { Err(error) } else { Ok(None) }
+                    }
+                }
+            });
+            match status {
+                Ok(Some(status)) => found(folder, &status),
+                Ok(None) => {}
+                Err(_) => return,
+            }
+            // Lets a request waiting for the connection take it first.
+            std::thread::yield_now();
+        }
+    }
+
+    /// Gmail's unread outside the inbox without All Mail: `criteria` (`elsewhere_query`)
+    /// searched in each of the user's label folders, one at a time (`folder_by_folder`'s
+    /// way), the threads found counted once where they are indexed (a thread with two
+    /// labels is in both folders). A message not indexed yet counts on its own, so one in
+    /// two labels' folders, not indexed in either, is counted twice. A folder whose search
+    /// fails is left out; a connection that fails stops the count.
+    fn gmail_elsewhere_by_folder(&self, own: &[&Folder], criteria: &str) -> Result<u32> {
+        let mut found: Vec<(&str, HashSet<u32>)> = Vec::new();
+        for folder in own {
+            let uids = self.with(true, |connection| {
+                match Self::search_uids(connection, folder, criteria) {
+                    Ok(uids) => Ok(Some(uids)),
+                    Err(error) if broken(&error) => Err(error),
+                    Err(_) => Ok(None),
+                }
+            })?;
+            if let Some(uids) = uids {
+                found.push((folder.name.as_str(), uids));
+            }
+            std::thread::yield_now();
+        }
+        Ok(threads_across(&found, |folder, uid| {
+            self.thread_of(folder, uid)
+        }))
+    }
+}
+
+/// How many threads these messages are in: one each where the index knows its thread
+/// (`thread`), and a thread of its own for each message not indexed yet.
+/// The user's own folders, whose unread count outside the inbox (`unread_elsewhere`):
+/// those of no role, but Blocked, whose mail is put away and never counted.
+fn own_folders<'a>(folders: &'a [Folder], hierarchy: &Hierarchy) -> Vec<&'a Folder> {
+    folders
+        .iter()
+        .filter(|f| f.role == Role::Label)
+        .filter(|f| !crate::blocking::is_label(&hierarchy.path(&f.name)))
+        .collect()
+}
+
+/// The threads of the UIDs found in several folders (`found`: each folder's name and
+/// UIDs), each counted once however many folders hold it (`thread`: its thread where it
+/// is indexed); a UID not indexed counts on its own.
+fn threads_across(
+    found: &[(&str, HashSet<u32>)],
+    thread: impl Fn(&str, u32) -> Option<String>,
+) -> u32 {
+    let mut threads = HashSet::new();
+    let mut unknown = 0u32;
+    for (folder, uids) in found {
+        for &uid in uids {
+            match thread(folder, uid) {
+                Some(id) => {
+                    threads.insert(id);
+                }
+                None => unknown = unknown.saturating_add(1),
+            }
+        }
+    }
+    u32::try_from(threads.len())
+        .unwrap_or(u32::MAX)
+        .saturating_add(unknown)
+}
+
+fn threads_of(uids: &HashSet<u32>, thread: impl Fn(u32) -> Option<String>) -> u32 {
+    let mut threads = HashSet::new();
+    let mut unknown = 0u32;
+    for &uid in uids {
+        match thread(uid) {
+            Some(id) => {
+                threads.insert(id);
+            }
+            None => unknown += 1,
+        }
+    }
+    (threads.len() as u32).saturating_add(unknown)
+}
+
+// ------------------------------------------------------------------ helpers
+
+/// AUTHENTICATE PLAIN: the password goes as base64 over the TLS connection.
+struct Plain<'a> {
+    username: &'a str,
+    password: &'a str,
+}
+
+impl ::imap::Authenticator for Plain<'_> {
+    type Response = Vec<u8>;
+    fn process(&self, _: &[u8]) -> Self::Response {
+        let mut response = vec![0];
+        response.extend_from_slice(self.username.as_bytes());
+        response.push(0);
+        response.extend_from_slice(self.password.as_bytes());
+        response
+    }
+}
+
+/// Runs `attempt`, and when it has not ended after `after`, a second one beside it: the
+/// first to succeed is the answer (the other's, if it comes, is dropped), or the last error
+/// when both fail. For signing in, which on a lost packet can hang until the connection's
+/// limit while a new connection signs in in seconds.
+fn hedged<T: Send + 'static>(
+    after: Duration,
+    attempt: impl Fn() -> Result<T> + Send + Sync + 'static,
+) -> Result<T> {
+    let attempt = Arc::new(attempt);
+    let (sender, answers) = std::sync::mpsc::channel();
+    let start = |sender: std::sync::mpsc::Sender<Result<T>>| {
+        let attempt = attempt.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(attempt());
+        });
+    };
+    start(sender.clone());
+    match answers.recv_timeout(after) {
+        Ok(answer) => return answer,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => bail!("the sign-in ended"),
+    }
+    eprintln!(
+        "nimbra: signing in to the mail server took over {} s; trying a second connection",
+        after.as_secs()
+    );
+    start(sender);
+    match answers.recv() {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => answers.recv().unwrap_or(Err(error)),
+        Err(_) => bail!("the sign-in ended"),
+    }
+}
+
+/// A secure connection to the IMAP server: TLS from the start, or after STARTTLS.
+fn secure_stream(servers: &Servers) -> Result<TlsStream> {
+    let server = &servers.imap;
+    match server.security {
+        Security::Tls => {
+            tls::connect_trusting(&server.host, server.port, server.certificate.as_deref())
+        }
+        Security::StartTls => starttls(server),
+    }
+}
+
+/// AUTHENTICATE XOAUTH2. The library sends the command alone and hands each challenge
+/// here: the first (empty) gets the sign-in string; a refusal comes as a second one (base64
+/// JSON), answered with an empty line, after which the server says NO.
+struct XOAuth2 {
+    initial: String,
+    sent: std::cell::Cell<bool>,
+}
+
+impl ::imap::Authenticator for XOAuth2 {
+    type Response = Vec<u8>;
+    fn process(&self, _: &[u8]) -> Self::Response {
+        if self.sent.replace(true) {
+            Vec::new()
+        } else {
+            self.initial.as_bytes().to_vec()
+        }
+    }
+}
+
+/// Signs in over a secure stream. A refused password or token is `SignedOut` (for
+/// `account`).
+#[cfg(test)]
+fn sign_in<S: Read + Write>(
+    servers: &Servers,
+    secret: &Secret,
+    account: &str,
+    stream: S,
+) -> Result<::imap::Session<S>> {
+    sign_in_knowing(servers, secret, account, stream, None).map(|(session, _)| session)
+}
+
+/// `sign_in`, with what the server said it can do before signing in when known (`Known`),
+/// so it is not asked: and those it said (or that were known), for the next time. Each
+/// question saved is a round trip, a second or more on a slow link.
+fn sign_in_knowing<S: Read + Write>(
+    servers: &Servers,
+    secret: &Secret,
+    account: &str,
+    stream: S,
+    known: Option<&[String]>,
+) -> Result<(::imap::Session<S>, Vec<String>)> {
+    let mut client = ::imap::Client::new(stream);
+    let mut told = None;
+    if servers.imap.security == Security::Tls {
+        let greeting = client
+            .read_greeting()
+            .map_err(|e| anyhow!(Offline).context(e))?;
+        told = greeting_abilities(&greeting);
+    }
+    let before = match told.or_else(|| known.map(<[String]>::to_vec)) {
+        Some(before) => before,
+        None => client
+            .capabilities()
+            .map(|c| ability_names(&c))
+            .unwrap_or_default(),
+    };
+    sign_in_with(servers, secret, account, client, &before).map(|session| (session, before))
+}
+
+/// Signs in on `client`, whose server can do `before` (`Known`).
+fn sign_in_with<S: Read + Write>(
+    servers: &Servers,
+    secret: &Secret,
+    account: &str,
+    client: ::imap::Client<S>,
+    before: &[String],
+) -> Result<::imap::Session<S>> {
+    let (plain, xoauth2) = (can(before, "AUTH=PLAIN"), can(before, "AUTH=XOAUTH2"));
+    let password = match secret {
+        Secret::Password(password) => password,
+        Secret::Bearer(_) if !xoauth2 => {
+            bail!("The mail server does not offer a way to sign in that Nimbra knows.")
+        }
+        Secret::Bearer(token) => {
+            let initial = crate::servers::xoauth2(&servers.username, token)?;
+            let signed_in = client.authenticate(
+                "XOAUTH2",
+                &XOAuth2 {
+                    initial,
+                    sent: std::cell::Cell::new(false),
+                },
+            );
+            return signed_in_or_refused(signed_in, servers, account, false);
+        }
+    };
+    let plain_answer = Plain {
+        username: &servers.username,
+        password,
+    };
+    let signed_in = if plain && can(before, "SASL-IR") {
+        // The answer goes with the command (RFC 4959): one round trip, not two.
+        use ::imap::Authenticator as _;
+        use base64::Engine as _;
+        let initial = base64::engine::general_purpose::STANDARD.encode(plain_answer.process(&[]));
+        client.authenticate(format!("PLAIN {initial}"), &plain_answer)
+    } else if plain {
+        client.authenticate("PLAIN", &plain_answer)
+    } else {
+        client.login(&servers.username, password)
+    };
+    signed_in_or_refused(signed_in, servers, account, true)
+}
+
+/// A folder as the debug log names it: its role, or "a label" for the user's own, whose
+/// names stay out of the log.
+fn folder_kind(folder: &Folder) -> String {
+    match folder.role {
+        Role::Label => "a label".into(),
+        role => format!("{role:?}"),
+    }
+}
+
+/// The session, or why there is none: NO or BAD is a refused sign-in. A refused password
+/// (`by_password`, not a token) may be one where the provider wants an app password.
+fn signed_in_or_refused<S: Read + Write>(
+    signed_in: std::result::Result<::imap::Session<S>, (::imap::Error, ::imap::Client<S>)>,
+    servers: &Servers,
+    account: &str,
+    by_password: bool,
+) -> Result<::imap::Session<S>> {
+    match signed_in {
+        Ok(session) => Ok(session),
+        // What the server said goes along (cleaned, short): "enable IMAP first" and the like
+        // is what tells someone setting up an account what to do.
+        // Gmail's limits at sign-in (too many connections, the day's bandwidth): busy, not
+        // refused.
+        Err((error, _)) if servers.is_gmail() && limited_by(&error) => {
+            Err(anyhow!(RateLimited).context(error.to_string()))
+        }
+        Err((::imap::Error::No(no), _)) => {
+            let said = said(&no.information);
+            let app_password = by_password
+                .then(|| {
+                    crate::mail::NeedsAppPassword::for_refusal(
+                        servers.is_gmail(),
+                        &servers.imap,
+                        &said,
+                    )
+                })
+                .flatten();
+            let refused = anyhow!(SignedOut {
+                account: account.to_string(),
+            })
+            .context(ServerSaid(said));
+            Err(match app_password {
+                Some(needs) => refused.context(needs),
+                None => refused,
+            })
+        }
+        Err((::imap::Error::Bad(_), _)) => Err(SignedOut {
+            account: account.to_string(),
+        }
+        .into()),
+        Err((error, _)) => Err(anyhow!(Offline).context(error.to_string())),
+    }
+}
+
+/// What a server said when it refused a sign-in, for whoever is setting the account up.
+#[derive(Debug)]
+pub struct ServerSaid(pub String);
+
+impl std::fmt::Display for ServerSaid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A server's words, made safe to show: no control characters, one line, 200 at most.
+fn said(text: &str) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    clean.chars().take(200).collect()
+}
+
+/// The IDLE connection's stream: the library sets how long a read may wait while idling.
+struct Idling(TlsStream);
+
+impl Read for Idling {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for Idling {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl ::imap::extensions::idle::SetReadTimeout for Idling {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> ::imap::Result<()> {
+        // None (after an IDLE) puts back the usual limit, not no limit at all.
+        self.0
+            .sock
+            .set_read_timeout(Some(timeout.unwrap_or(IDLE_IO)))
+            .map_err(::imap::Error::Io)
+    }
+}
+
+/// How an IDLE connection ended, when it was not by failing.
+enum Ended {
+    /// The client is gone.
+    Stopped,
+    /// The server cannot IDLE.
+    Unable,
+}
+
+/// The IDLE thread: waits on the inbox over a connection of its own, announcing each
+/// change, and connects again (waiting longer each time) when the connection fails.
+fn idle_inbox(watch: &Watch, servers: &Servers, credential: &Credential) {
+    let mut retry = RETRY_FIRST;
+    let mut watched_before = false;
+    loop {
+        let began = Instant::now();
+        let mut watching = false;
+        let ended = idle_session(watch, servers, credential, watched_before, &mut watching);
+        watch.listening(false);
+        watched_before |= watching;
+        // A connection that lasted: the next failure starts the waits over.
+        if watching && began.elapsed() >= IDLE_IO {
+            retry = RETRY_FIRST;
+        }
+        match ended {
+            Ok(Ended::Stopped) => return,
+            Ok(Ended::Unable) => return watch.give_up(),
+            // The password was refused, or Microsoft ended the sign-in: polling tells the
+            // app. Never tried again from here, so a wrong one is not sent over and over.
+            Err(error) if error.is::<SignedOut>() => return watch.give_up(),
+            Err(_) => {}
+        }
+        if !watch.pause(retry) {
+            return;
+        }
+        retry = next_retry(retry);
+    }
+}
+
+/// One IDLE connection, from connecting until it fails or the client goes. `again`: one
+/// watched before, so changes may have come while there was none: announced at once.
+/// `watching` is set once the inbox is open.
+fn idle_session(
+    watch: &Watch,
+    servers: &Servers,
+    credential: &Credential,
+    again: bool,
+    watching: &mut bool,
+) -> Result<Ended> {
+    let secret = credential.secret()?;
+    let stream = secure_stream(servers)?;
+    {
+        let mut state = watch.state.lock().unwrap();
+        let socket = stream.sock.try_clone()?;
+        if state.stop {
+            return Ok(Ended::Stopped);
+        }
+        state.socket = Some(socket);
+    }
+    let known = watch.known();
+    let (mut session, before) = sign_in_knowing(
+        servers,
+        &secret,
+        "",
+        Idling(stream),
+        known.as_ref().map(|k| k.before.as_slice()),
+    )
+    .map_err(|error| {
+        // A refused token: a new one at the next try, after a wait.
+        if error.is::<SignedOut>() && credential.refused(&secret) {
+            token_refused("IMAP")
+        } else {
+            error
+        }
+    })?;
+    // Asked each time here, off the way of anyone waiting: what the other connections
+    // take as known (`Known`) stays as the server says.
+    let after = session
+        .capabilities()
+        .map(|c| ability_names(&c))
+        .unwrap_or_default();
+    let able = can(&after, "IDLE");
+    if !after.is_empty() {
+        watch.keep_known(Some(Known { before, after }));
+    }
+    if !able {
+        let _ = session.logout();
+        return Ok(Ended::Unable);
+    }
+    // Read-only: this connection never changes anything.
+    session.examine("INBOX")?;
+    *watching = true;
+    // Listening from here: before a change that came meanwhile is announced (`again`).
+    watch.listening(true);
+    if again {
+        watch.announce();
+    }
+    loop {
+        if watch.stopped() {
+            return Ok(Ended::Stopped);
+        }
+        let waited = session
+            .idle()
+            .timeout(IDLE_RENEW)
+            .keepalive(false)
+            .wait_while(|response| !announces_change(&response));
+        let outcome = match waited {
+            Ok(outcome) => outcome,
+            Err(_) if watch.stopped() => return Ok(Ended::Stopped),
+            Err(error) => return Err(error.into()),
+        };
+        // What came while IDLE was being ended counts too.
+        let more = session
+            .take_all_unsolicited()
+            .any(|response| announces_change(&response));
+        if outcome == ::imap::extensions::idle::WaitOutcome::MailboxChanged || more {
+            watch.announce();
+        }
+    }
+}
+
+/// IMAP on a plain connection made secure with STARTTLS before anything else. A server
+/// that does not take it is refused.
+fn starttls(server: &Server) -> Result<TlsStream> {
+    let (host, port) = (server.host.as_str(), server.port);
+    tls::secure_trusting(host, server.certificate.as_deref(), || {
+        plain_starttls(host, port)
+    })
+}
+
+/// A plain connection where the server just agreed to STARTTLS, ready for the handshake.
+fn plain_starttls(host: &str, port: u16) -> Result<std::net::TcpStream> {
+    let mut stream = tls::tcp(host, port)?;
+    let greeting = read_line(&mut stream)?;
+    if !greeting.starts_with("* OK") && !greeting.starts_with("* PREAUTH") {
+        bail!("{host} did not greet as an IMAP server does.");
+    }
+    stream.write_all(b"a0 STARTTLS\r\n")?;
+    loop {
+        let line = read_line(&mut stream)?;
+        if line.starts_with("a0 ") {
+            if !line.starts_with("a0 OK") {
+                bail!(
+                    "{host} does not offer a secure connection (STARTTLS), so Nimbra did not sign in."
+                );
+            }
+            break;
+        }
+    }
+    Ok(stream)
+}
+
+/// One line from a plain connection, read byte by byte so nothing past it is taken (the
+/// TLS handshake follows it).
+fn read_line(stream: &mut TcpStream) -> Result<String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8];
+    while line.len() < 4096 {
+        if stream.read(&mut byte).map_err(|_| anyhow!(Offline))? == 0 {
+            bail!(Offline);
+        }
+        if byte[0] == b'\n' {
+            return Ok(String::from_utf8_lossy(&line).trim_end().to_string());
+        }
+        line.push(byte[0]);
+    }
+    bail!("The server sent a line too long to be IMAP.")
+}
+
+/// UID COPY, with the folder name quoted (the library leaves it bare, so a name with a
+/// space would be cut short, and one with quotes would change the command).
+fn copy_to(connection: &mut Connection, uids: &str, folder: &str) -> Result<()> {
+    if uids.is_empty()
+        || !uids
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b':' || b == b',')
+    {
+        bail!("unexpected message list");
+    }
+    connection
+        .session
+        .run_command_and_check_ok(format!("UID COPY {uids} {}", quote(folder)?))?;
+    Ok(())
+}
+
+/// Whether an error means the connection is gone (rather than a refusal).
+/// Gmail's servers saying to slow down or come back later: `[THROTTLED]`, `[OVERQUOTA]`,
+/// `[LIMIT]`, `[UNAVAILABLE]`, too many connections at once, or the day's bandwidth used up.
+fn limited(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<::imap::Error>()
+            .is_some_and(limited_by)
+    })
+}
+
+/// `limited`, for one error of the IMAP library: what the server said, and its code.
+fn limited_by(error: &::imap::Error) -> bool {
+    let said = match error {
+        ::imap::Error::No(no) => format!("{:?} {}", no.code, no.information),
+        ::imap::Error::Bad(bad) => format!("{:?} {}", bad.code, bad.information),
+        ::imap::Error::Bye(bye) => format!("{:?} {}", bye.code, bye.information),
+        _ => return false,
+    };
+    limited_said(&said)
+}
+
+/// `limited_by`, from what the server said (its code and words).
+fn limited_said(said: &str) -> bool {
+    let said = said.to_ascii_lowercase();
+    [
+        "throttled",
+        "overquota",
+        "[limit]",
+        "unavailable",
+        "too many simultaneous connections",
+        "bandwidth limits",
+        "command or bandwidth",
+    ]
+    .iter()
+    .any(|sign| said.contains(sign))
+}
+
+fn broken(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<::imap::Error>(),
+            Some(::imap::Error::Io(_) | ::imap::Error::ConnectionLost | ::imap::Error::Bye(_))
+        ) || cause.downcast_ref::<std::io::Error>().is_some()
+    })
+}
+
+/// Selects `folder`. A server may first tell of a message's flags that changed (on
+/// another connection, say: `* 5 FETCH (UID 1508 FLAGS (\\Seen))`), which the imap crate
+/// does not take in a SELECT's reply. The folder was selected all the same and the news is
+/// told now, so it is selected again, and that reply reads.
+fn select_folder<S: Read + Write>(
+    session: &mut ::imap::Session<S>,
+    folder: &str,
+) -> Result<::imap::types::Mailbox> {
+    let mailbox = match session.select(folder) {
+        Err(::imap::Error::Unexpected(imap_proto::Response::Fetch(..))) => {
+            session.select(folder)?
+        }
+        selected => selected?,
+    };
+    // What the server said unasked (EXISTS, FETCH) about the folder before: SELECT has
+    // the news, and the library would keep it all for as long as the connection lasts.
+    session.take_all_unsolicited().for_each(drop);
+    Ok(mailbox)
+}
+
+/// The body of message `uid` in `fetched`. The server may tell of the same message's
+/// flags in a reply of its own first (`FETCH (UID … FLAGS …)`), with no body: the one with
+/// the body is taken.
+fn body_of(fetched: &::imap::types::Fetches, uid: u32) -> Option<Vec<u8>> {
+    fetched
+        .iter()
+        .filter(|fetch| fetch.uid == Some(uid))
+        .find_map(|fetch| fetch.body())
+        .map(<[u8]>::to_vec)
+}
+
+/// Asks for some messages with a query, saying whether the reply could not be read
+/// (`readable`).
+type Ask<'a> = dyn FnMut(&[u32], &str) -> Result<Option<::imap::Error>> + 'a;
+
+/// Asks for `uids` with `query` through `ask`, which says whether the reply could not be
+/// read (a new connection is then ready): then with `simpler` for them all, when given,
+/// and failing that by halves down to each message at fault, which `passed_over` is told
+/// of. Errors other than an unreadable reply end it.
+fn readable(
+    uids: &[u32],
+    query: &str,
+    simpler: Option<&str>,
+    ask: &mut Ask,
+    passed_over: &mut dyn FnMut(u32, &::imap::Error),
+) -> Result<()> {
+    let Some(error) = ask(uids, query)? else {
+        return Ok(());
+    };
+    if let Some(simpler) = simpler {
+        return readable(uids, simpler, None, ask, passed_over);
+    }
+    if let [uid] = uids {
+        passed_over(*uid, &error);
+        return Ok(());
+    }
+    let (first, rest) = uids.split_at(uids.len() / 2);
+    readable(first, query, None, ask, passed_over)?;
+    readable(rest, query, None, ask, passed_over)
+}
+
+/// A reply the imap crate could not read: its parser rejected a line (reported as a BYE
+/// with no words of the server's), or a whole reply.
+fn unreadable(error: &::imap::Error) -> bool {
+    match error {
+        ::imap::Error::Parse(_) => true,
+        ::imap::Error::Bye(bye) => bye.code.is_none() && bye.information == "no explanation given",
+        _ => false,
+    }
+}
+
+/// The connection itself failed (an I/O error, or it was lost): the network, most likely.
+/// A BYE is not: the server answered.
+fn unreachable(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<::imap::Error>(),
+            Some(::imap::Error::Io(_) | ::imap::Error::ConnectionLost)
+        ) || cause.downcast_ref::<std::io::Error>().is_some()
+    })
+}
+
+/// Gmail's X-GM-LABELS as the app knows them: `\Inbox`, `\Sent` and `\Draft` as INBOX, SENT
+/// and DRAFT, a label by its folder's id (Gmail names it as it names the folder). Its other
+/// system labels (`\Important`, `\Starred`, which the flags say) are left out.
+fn gmail_labels<'a>(raw: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut labels = Vec::new();
+    for label in raw {
+        let id = match label {
+            l if l.eq_ignore_ascii_case("\\Inbox") => "INBOX".to_string(),
+            l if l.eq_ignore_ascii_case("\\Sent") => "SENT".to_string(),
+            l if l.eq_ignore_ascii_case("\\Draft") => "DRAFT".to_string(),
+            l if l.starts_with('\\') || l.is_empty() => continue,
+            l => label_id(l),
+        };
+        if !labels.contains(&id) {
+            labels.push(id);
+        }
+    }
+    labels
+}
+
+/// A label as X-GM-LABELS takes it in a STORE: `\Inbox` for INBOX, a label by its
+/// folder's name, quoted. `None` for one Gmail keeps no label of (SENT, DRAFT, ARCHIVE).
+fn gmail_label_name(label: &str, folders: &[Folder]) -> Result<Option<String>> {
+    if label == "INBOX" {
+        return Ok(Some("\\Inbox".into()));
+    }
+    match folders
+        .iter()
+        .find(|f| f.role == Role::Label && f.label() == label)
+    {
+        Some(folder) => Ok(Some(quote(&folder.name)?)),
+        None => Ok(None),
+    }
+}
+
+fn flags_of(flags: &[::imap::types::Flag<'_>]) -> (bool, bool) {
+    use ::imap::types::Flag;
+    (
+        flags.iter().any(|f| matches!(f, Flag::Seen)),
+        flags.iter().any(|f| matches!(f, Flag::Flagged)),
+    )
+}
+
+/// Takes the flags fetched into the index, noting each thread whose flags changed. The
+/// UIDs fetched.
+fn take_flags(
+    known: &mut Indexed,
+    fetched: &::imap::types::Fetches,
+    touched: &mut Vec<(String, bool)>,
+) -> HashSet<u32> {
+    let mut present = HashSet::new();
+    for fetch in fetched.iter() {
+        let Some(uid) = fetch.uid else { continue };
+        present.insert(uid);
+        let (seen, flagged) = flags_of(fetch.flags());
+        let labels = fetch.gmail_labels().map(gmail_labels);
+        if let Some(entry) = known.messages.get_mut(&uid) {
+            let relabelled = labels.is_some() && entry.labels != labels;
+            if entry.seen != seen || entry.flagged != flagged || relabelled {
+                entry.seen = seen;
+                entry.flagged = flagged;
+                if relabelled {
+                    entry.labels = labels;
+                }
+                touched.push((entry.thread.clone(), false));
+            }
+        }
+    }
+    present
+}
+
+/// A CHANGEDSINCE answer that does not reach HIGHESTMODSEQ: the server moved it but left
+/// the change out (some do, for one just made), so every flag is asked for instead.
+fn falls_short(fetched: &::imap::types::Fetches, highest: u64) -> bool {
+    fetched.iter().filter_map(|f| f.mod_seq()).max() < Some(highest)
+}
+
+/// Takes out of the index the messages the server no longer has, noting their threads.
+fn drop_gone(known: &mut Indexed, present: &HashSet<u32>, touched: &mut Vec<(String, bool)>) {
+    let gone: Vec<u32> = known
+        .messages
+        .keys()
+        .filter(|uid| !present.contains(uid))
+        .copied()
+        .collect();
+    for uid in gone {
+        if let Some(entry) = known.messages.remove(&uid) {
+            touched.push((entry.thread, false));
+        }
+    }
+}
+
+/// How many threads a folder's `unseen` (STATUS UNSEEN) unread messages make, as the other
+/// providers count: those indexed once per thread, the rest (older than the index reaches)
+/// each as a thread of its own.
+fn unread_threads(known: Option<&Indexed>, unseen: u32) -> u32 {
+    let mut threads = HashSet::new();
+    let mut indexed = 0;
+    for entry in known.into_iter().flat_map(|k| k.messages.values()) {
+        if !entry.seen {
+            threads.insert(entry.thread.as_str());
+            indexed += 1;
+        }
+    }
+    threads.len() as u32 + unseen.saturating_sub(indexed)
+}
+
+/// The UIDs the server said went (VANISHED), among what it said unasked.
+fn vanished(
+    responses: impl Iterator<Item = ::imap::types::UnsolicitedResponse>,
+) -> Vec<std::ops::RangeInclusive<u32>> {
+    responses
+        .filter_map(|response| match response {
+            ::imap::types::UnsolicitedResponse::Vanished { uids, .. } => Some(uids),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// Takes out of the index the messages the server said went, noting their threads.
+fn drop_vanished(
+    known: &mut Indexed,
+    gone: &[std::ops::RangeInclusive<u32>],
+    touched: &mut Vec<(String, bool)>,
+) {
+    let uids: Vec<u32> = known
+        .messages
+        .keys()
+        .filter(|uid| gone.iter().any(|range| range.contains(uid)))
+        .copied()
+        .collect();
+    for uid in uids {
+        if let Some(entry) = known.messages.remove(&uid) {
+            touched.push((entry.thread, false));
+        }
+    }
+}
+
+/// The UIDs of the selected folder's newest `count` messages, oldest first, and whether
+/// they are all it has. `exists` and `next` are what its SELECT said; a message that came
+/// since is left for the next look (`UID next:*`).
+///
+/// Asked by position (FETCH by sequence number), so a folder of half a million messages
+/// costs what one of a few hundred does: `UID SEARCH ALL` sends every UID the folder has,
+/// which took Gmail half a minute for a large All Mail.
+fn newest_uids<S: Read + Write>(
+    session: &mut ::imap::Session<S>,
+    exists: u32,
+    next: u32,
+    count: usize,
+) -> Result<(Vec<u32>, bool)> {
+    if exists == 0 || count == 0 {
+        return Ok((Vec::new(), true));
+    }
+    let count = u32::try_from(count).unwrap_or(u32::MAX);
+    let first = exists.saturating_sub(count - 1).max(1);
+    let fetched = session.fetch(format!("{first}:*"), "UID")?;
+    let mut uids: Vec<u32> = fetched
+        .iter()
+        .filter_map(|fetch| fetch.uid)
+        .filter(|uid| next == 0 || *uid < next)
+        .collect();
+    uids.sort_unstable();
+    uids.dedup();
+    Ok((uids, first == 1))
+}
+
+/// The UIDs of the `count` messages of the selected folder just older than the one with
+/// UID `uid`, oldest first, and whether they reach its first message. By position, as
+/// `newest_uids`: where `uid` is, then the messages before it. When it is gone, or moved
+/// between the two (a message before it went meanwhile), by UID SEARCH instead.
+fn uids_before<S: Read + Write>(
+    session: &mut ::imap::Session<S>,
+    uid: u32,
+    count: usize,
+) -> Result<(Vec<u32>, bool)> {
+    if uid <= 1 || count == 0 {
+        return Ok((Vec::new(), uid <= 1));
+    }
+    let at = session
+        .uid_fetch(uid.to_string(), "UID")?
+        .iter()
+        .find(|fetch| fetch.uid == Some(uid))
+        .map(|fetch| fetch.message);
+    if let Some(at) = at {
+        if at <= 1 {
+            return Ok((Vec::new(), true));
+        }
+        let first = at
+            .saturating_sub(u32::try_from(count).unwrap_or(u32::MAX))
+            .max(1);
+        let fetched = session.fetch(format!("{first}:{at}"), "UID")?;
+        // Still where it was: nothing before it went in between.
+        if fetched
+            .iter()
+            .any(|fetch| fetch.message == at && fetch.uid == Some(uid))
+        {
+            let mut uids: Vec<u32> = fetched
+                .iter()
+                .filter_map(|fetch| fetch.uid)
+                .filter(|older| *older < uid)
+                .collect();
+            uids.sort_unstable();
+            uids.dedup();
+            return Ok((uids, first == 1));
+        }
+    }
+    let mut uids: Vec<u32> = session
+        .uid_search(format!("UID 1:{}", uid - 1))?
+        .into_iter()
+        .filter(|older| *older < uid)
+        .collect();
+    uids.sort_unstable();
+    let whole = uids.len() <= count;
+    let start = uids.len().saturating_sub(count);
+    Ok((uids.split_off(start), whole))
+}
+
+fn find_by_message_id(connection: &mut Connection, message_id: &str) -> Result<Option<u32>> {
+    if !crate::mail::is_message_id(message_id) {
+        return Ok(None);
+    }
+    let found = connection
+        .session
+        .uid_search(format!("HEADER Message-ID {}", quote(message_id)?))?;
+    Ok(found.into_iter().max())
+}
+
+/// A list row's place in the list: newest first, then by thread id, so rows of the same
+/// moment keep one order from one listing to the next.
+fn row_key(row: &Summary) -> (i64, &str) {
+    (row.timestamp_ms, row.id.as_str())
+}
+
+/// Where a page of a list starts (`threads_page`'s token).
+#[derive(Debug, PartialEq)]
+enum PageFrom {
+    /// After this many rows: the tokens of earlier versions, kept by the apps' stores.
+    Offset(usize),
+    /// After the row at this place (`row_key`).
+    After((i64, String)),
+}
+
+impl PageFrom {
+    /// The token of the page after `row`.
+    fn after(row: &Summary) -> String {
+        format!("a{}:{}", row.timestamp_ms, row.id)
+    }
+
+    fn parse(token: &str) -> Result<Self> {
+        if let Some(rest) = token.strip_prefix('a') {
+            let (at, id) = rest.split_once(':').context("unexpected page token")?;
+            if !is_thread_id(id) {
+                bail!("unexpected page token");
+            }
+            return Ok(Self::After((
+                at.parse().context("unexpected page token")?,
+                id.to_string(),
+            )));
+        }
+        Ok(Self::Offset(
+            token.parse().context("unexpected page token")?,
+        ))
+    }
+}
+
+/// One thread's relabel in a batch (`Client::relabel_all`): labels added and taken off,
+/// and where each message goes back to (`relabel_back`).
+struct Relabel {
+    thread: String,
+    add: Vec<String>,
+    remove: Vec<String>,
+    back: Option<BTreeMap<String, Vec<String>>>,
+}
+
+impl Relabel {
+    fn of(thread: &str, add: &[&str], remove: &[&str]) -> Self {
+        Self {
+            thread: thread.to_string(),
+            add: add.iter().map(|l| l.to_string()).collect(),
+            remove: remove.iter().map(|l| l.to_string()).collect(),
+            back: None,
+        }
+    }
+}
+
+/// UIDs in one command at most: a set of them stays far below the line length servers
+/// take, even when none are next to each other.
+const UIDS_AT_ONCE: usize = 250;
+
+/// The flag stores, moves and deletes of a batch of changes, held while the batch is
+/// planned and then sent grouped by folder as UID sets: a few commands for hundreds of
+/// threads, where one thread at a time took a few each.
+#[derive(Default)]
+struct Held {
+    /// (folder, what is stored) and the UIDs.
+    stores: Vec<((String, String), Vec<u32>)>,
+    /// (from folder, to folder) and the UIDs copied there, the message staying where it is.
+    copies: Vec<((String, String), Vec<u32>)>,
+    /// The server was seen to keep a message where it was when it was copied (one copy was
+    /// made at once and looked at): the others are held.
+    copies_kept: bool,
+    /// (from folder, to folder) and the UIDs.
+    moves: Vec<((String, String), Vec<u32>)>,
+    /// Folder and the UIDs removed for good.
+    deletes: Vec<(String, Vec<u32>)>,
+}
+
+impl Held {
+    fn store(&mut self, folder: &str, uids: &[u32], what: String) {
+        add_uids(&mut self.stores, (folder.to_string(), what), uids);
+    }
+
+    fn copy(&mut self, copy: &(Folder, u32, Entry), to: &str) {
+        add_uids(
+            &mut self.copies,
+            (copy.0.name.clone(), to.to_string()),
+            &[copy.1],
+        );
+    }
+
+    fn move_to(&mut self, copy: &(Folder, u32, Entry), to: &str) {
+        add_uids(
+            &mut self.moves,
+            (copy.0.name.clone(), to.to_string()),
+            &[copy.1],
+        );
+    }
+
+    fn delete(&mut self, copy: &(Folder, u32, Entry)) {
+        add_uids(&mut self.deletes, copy.0.name.clone(), &[copy.1]);
+    }
+
+    /// The stores held, sent now: before a copy, which takes the message's flags with it.
+    fn send_stores(&mut self, connection: &mut Connection) -> Result<()> {
+        for ((folder, what), uids) in std::mem::take(&mut self.stores) {
+            Client::select(connection, &folder)?;
+            for set in uid_sets(uids) {
+                connection.session.uid_store(&set, &what)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything held, sent: the stores (a copy takes the flags), then the copies (made
+    /// while what they are made from is still there), then the moves, then the deletes.
+    fn send(&mut self, connection: &mut Connection) -> Result<()> {
+        self.send_stores(connection)?;
+        for ((from, to), uids) in std::mem::take(&mut self.copies) {
+            Client::select(connection, &from)?;
+            for set in uid_sets(uids) {
+                copy_to(connection, &set, &to)?;
+            }
+        }
+        for ((from, to), uids) in std::mem::take(&mut self.moves) {
+            Client::select(connection, &from)?;
+            for set in uid_sets(uids) {
+                if connection.abilities.uid_move {
+                    connection.session.uid_mv(&set, &to)?;
+                } else {
+                    copy_to(connection, &set, &to)?;
+                    expunge_set(connection, &set)?;
+                }
+            }
+        }
+        for (folder, uids) in std::mem::take(&mut self.deletes) {
+            Client::select(connection, &folder)?;
+            for set in uid_sets(uids) {
+                expunge_set(connection, &set)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `uids` added to the group under `key`, which is made when there is none.
+fn add_uids<K: PartialEq>(groups: &mut Vec<(K, Vec<u32>)>, key: K, uids: &[u32]) {
+    match groups.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, held)) => held.extend_from_slice(uids),
+        None => groups.push((key, uids.to_vec())),
+    }
+}
+
+/// UID sets for these UIDs, each of `UIDS_AT_ONCE` at most.
+fn uid_sets(mut uids: Vec<u32>) -> Vec<String> {
+    uids.sort_unstable();
+    uids.dedup();
+    uids.chunks(UIDS_AT_ONCE).map(uid_set).collect()
+}
+
+/// Removes these messages of the folder open for good: \Deleted, then expunged (only
+/// them, where the server can).
+fn expunge_set(connection: &mut Connection, set: &str) -> Result<()> {
+    connection
+        .session
+        .uid_store(set, "+FLAGS.SILENT (\\Deleted)")?;
+    if connection.abilities.uidplus {
+        connection.session.uid_expunge(set)?;
+    } else {
+        connection.session.expunge()?;
+    }
+    Ok(())
+}
+
+/// "1,4:7,9" for a list of UIDs.
+fn uid_set(uids: &[u32]) -> String {
+    let mut sorted = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < sorted.len() {
+        let start = sorted[i];
+        let mut end = start;
+        while i + 1 < sorted.len() && sorted[i + 1] == end + 1 {
+            i += 1;
+            end = sorted[i];
+        }
+        parts.push(if start == end {
+            start.to_string()
+        } else {
+            format!("{start}:{end}")
+        });
+        i += 1;
+    }
+    parts.join(",")
+}
+
+/// A thread's copies grouped by folder name.
+fn group(copies: &[(Folder, u32, Entry)]) -> Vec<(String, Vec<u32>)> {
+    let mut groups: Vec<(String, Vec<u32>)> = Vec::new();
+    for (folder, uid, _) in copies {
+        match groups.iter_mut().find(|(name, _)| *name == folder.name) {
+            Some((_, uids)) => uids.push(*uid),
+            None => groups.push((folder.name.clone(), vec![*uid])),
+        }
+    }
+    groups
+}
+
+/// A list row from a thread's copies.
+fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
+    let mut messages: Vec<&Entry> = Vec::new();
+    let mut labels_of: HashMap<&str, Vec<String>> = HashMap::new();
+    for (folder, entry) in copies {
+        let labels = labels_of.entry(&entry.message_id).or_default();
+        // Its folder's label, and on Gmail's servers every label it has (All Mail is none).
+        let own = (folder.role != Role::All).then(|| folder.label());
+        for label in own
+            .into_iter()
+            .chain(entry.labels.iter().flatten().cloned())
+        {
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+        if !messages.iter().any(|m| m.message_id == entry.message_id) {
+            messages.push(entry);
+        }
+    }
+    // Flags: a message is read or starred if any of its copies is. The account's own copy
+    // in Sent or Drafts is read by nature, so it says nothing of the others: a message sent
+    // to oneself is unread while its Inbox copy is, and one only in Sent never is.
+    for message in &messages {
+        let copies_of = copies
+            .iter()
+            .filter(|(_, e)| e.message_id == message.message_id);
+        let (mut received, mut seen, mut flagged) = (false, false, false);
+        for (folder, entry) in copies_of {
+            // In All Mail, a message that is only the account's own (Sent, Drafts).
+            let own_in_all = folder.role == Role::All
+                && entry.labels.as_ref().is_some_and(|l| {
+                    l.iter().any(|l| l == "SENT" || l == "DRAFT") && !l.iter().any(|l| l == "INBOX")
+                });
+            if !matches!(folder.role, Role::Sent | Role::Drafts) && !own_in_all {
+                received = true;
+                seen |= entry.seen;
+            }
+            flagged |= entry.flagged;
+        }
+        let labels = labels_of.entry(&message.message_id).or_default();
+        if received && !seen {
+            labels.push("UNREAD".into());
+        }
+        if flagged {
+            labels.push("STARRED".into());
+        }
+    }
+    messages.sort_by_key(|m| m.timestamp_ms);
+    let latest = messages.last().copied();
+    let message_labels: Vec<Vec<String>> = messages
+        .iter()
+        .map(|m| {
+            labels_of
+                .get(m.message_id.as_str())
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    let mut labels: Vec<String> = Vec::new();
+    for label in message_labels.iter().flatten() {
+        if !labels.contains(label) {
+            labels.push(label.clone());
+        }
+    }
+    let people = messages
+        .iter()
+        .zip(&message_labels)
+        .map(|(m, labels)| Met {
+            from: m.from.clone(),
+            to: m.to.clone(),
+            cc: m.cc.clone(),
+            timestamp_ms: m.timestamp_ms,
+            sent: labels.iter().any(|l| l == "SENT"),
+        })
+        .collect();
+    let sender_address = latest
+        .and_then(|m| {
+            if recipient {
+                m.to.first().map(|p| p.address.trim().to_string())
+            } else {
+                Some(m.from.address.trim().to_string())
+            }
+        })
+        .unwrap_or_default();
+    let sender = latest.map_or_else(String::new, |m| {
+        if recipient {
+            m.to.iter()
+                .map(|p| p.label().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            crate::mail::sender_name(&if m.from.name.is_empty() {
+                m.from.address.clone()
+            } else {
+                format!("{} <{}>", m.from.name, m.from.address)
+            })
+        }
+    });
+    let brand_domain = latest
+        .filter(|_| !recipient)
+        .and_then(|m| m.dmarc_domain.clone());
+    let authenticity = latest
+        .filter(|_| !recipient)
+        .map_or_else(Default::default, Entry::authenticity);
+    // Each message from whichever copy has been looked at: any with files is enough; none
+    // only once every message has been looked at.
+    let looked: Vec<Option<bool>> = messages
+        .iter()
+        .map(|message| {
+            copies
+                .iter()
+                .filter(|(_, e)| e.message_id == message.message_id)
+                .find_map(|(_, e)| e.has_attachments)
+        })
+        .collect();
+    let has_attachments = if looked.contains(&Some(true)) {
+        Some(true)
+    } else {
+        looked.iter().all(Option::is_some).then_some(false)
+    };
+    Summary {
+        id: id.to_string(),
+        sender,
+        sender_address,
+        brand_domain,
+        authenticity,
+        subject: messages
+            .first()
+            .map(|m| m.subject.clone())
+            .unwrap_or_default(),
+        snippet: latest.map(|m| m.snippet.clone()).unwrap_or_default(),
+        timestamp_ms: latest.map_or(0, |m| m.timestamp_ms),
+        message_count: messages.len(),
+        unread: labels.iter().any(|l| l == "UNREAD"),
+        starred: labels.iter().any(|l| l == "STARRED"),
+        labels,
+        message_labels,
+        senders: messages
+            .iter()
+            .map(|m| m.from.address.trim().to_lowercase())
+            .collect(),
+        has_attachments,
+        people,
+    }
+}
+
+/// The id of the thread a message is in, as the listing names it: its first References,
+/// else its In-Reply-To, else its own Message-ID (each as `mime::headers` reads them) is the
+/// thread's root (`thread_id`). For a message read elsewhere than over IMAP (Microsoft
+/// Graph, for push) to name the same thread. Memory only.
+pub fn thread_id_for(references: &[String], in_reply_to: Option<&str>, message_id: &str) -> String {
+    let root = references
+        .first()
+        .map(String::as_str)
+        .or(in_reply_to)
+        .unwrap_or(message_id);
+    thread_id(root)
+}
+
+/// A thread's id: a hash of its first message's Message-ID (hex, so it is a safe id).
+fn thread_id(root: &str) -> String {
+    let digest = Sha256::digest(root.trim().as_bytes());
+    digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
+}
+
+fn is_thread_id(id: &str) -> bool {
+    id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// How a server writes a folder inside another: the separator its LIST gives (often "/",
+/// "." on many), and the personal prefix every folder but the inbox sits under, if any
+/// ("INBOX." on servers that keep folders inside the inbox). Labels are named by path with
+/// "/" whatever the server's own separator, as Gmail's and JMAP's are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Hierarchy {
+    separator: char,
+    /// Written before a top-level folder's name (encoded): "" or "INBOX" and the separator.
+    prefix: String,
+}
+
+impl Default for Hierarchy {
+    fn default() -> Self {
+        Self {
+            separator: '/',
+            prefix: String::new(),
+        }
+    }
+}
+
+impl Hierarchy {
+    /// From LIST's answers: each folder's name (encoded) and separator. The inbox's
+    /// separator, else the first one given; the "INBOX." prefix when the separator is not
+    /// "/" and every other folder is under the inbox.
+    fn of<'a>(names: impl Iterator<Item = (&'a str, Option<&'a str>)>) -> Self {
+        let names: Vec<(&str, Option<char>)> = names
+            .map(|(name, delimiter)| (name, delimiter.and_then(|d| d.chars().next())))
+            .collect();
+        let separator = names
+            .iter()
+            .find(|(name, d)| name.eq_ignore_ascii_case("INBOX") && d.is_some())
+            .or_else(|| names.iter().find(|(_, d)| d.is_some()))
+            .and_then(|(_, d)| *d)
+            .unwrap_or('/');
+        let under = format!("INBOX{separator}");
+        let others: Vec<&str> = names
+            .iter()
+            .map(|(name, _)| *name)
+            .filter(|name| !name.eq_ignore_ascii_case("INBOX"))
+            .collect();
+        let prefixed = separator != '/'
+            && !others.is_empty()
+            && others.iter().all(|name| {
+                name.len() > under.len() && name[..under.len()].eq_ignore_ascii_case(&under)
+            });
+        let prefix = if prefixed {
+            others[0][..under.len()].to_string()
+        } else {
+            String::new()
+        };
+        Self { separator, prefix }
+    }
+
+    /// A folder's name (encoded, as LIST gives it) as a label's path: "Parent/Child".
+    fn path(&self, folder: &str) -> String {
+        let own = folder.strip_prefix(self.prefix.as_str()).unwrap_or(folder);
+        let decoded = decode_utf7(own);
+        if self.separator == '/' {
+            decoded
+        } else {
+            decoded.replace(self.separator, "/")
+        }
+    }
+
+    /// A label's path as the folder's name on the server (encoded). Refuses an empty part,
+    /// and one holding the server's own separator, which would make a folder inside.
+    fn folder(&self, path: &str) -> Result<String> {
+        let parts = label_path(path)?;
+        if self.separator != '/' && parts.iter().any(|part| part.contains(self.separator)) {
+            bail!(
+                "A folder's name cannot have “{}” on this server.",
+                self.separator
+            );
+        }
+        let joined = parts.join(&self.separator.to_string());
+        Ok(format!("{}{}", self.prefix, encode_utf7(&joined)))
+    }
+}
+
+/// A label's path in its parts: "Finance / Taxes" is ["Finance", "Taxes"]. Each part is
+/// trimmed and none may be empty; the whole is at most 200 characters.
+fn label_path(path: &str) -> Result<Vec<String>> {
+    let path = path.trim();
+    if path.is_empty() || path.chars().count() > 200 || path.chars().any(char::is_control) {
+        bail!("That name cannot be a folder.");
+    }
+    let parts: Vec<String> = path
+        .split('/')
+        .map(|part| part.trim().to_string())
+        .collect();
+    if parts.iter().any(String::is_empty) {
+        bail!("Each folder in the path needs a name.");
+    }
+    Ok(parts)
+}
+
+/// A user label's id: "f" and its folder's name in hex.
+fn label_id(folder: &str) -> String {
+    let hex: String = folder.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("f{hex}")
+}
+
+fn folder_of_label(id: &str) -> Result<String> {
+    let hex = id.strip_prefix('f').context("unexpected label id")?;
+    let name = from_hex(hex).context("unexpected label id")?;
+    if !folder_name_ok(&name) {
+        bail!("unexpected label id");
+    }
+    Ok(name)
+}
+
+/// A message's key: folder (hex), the folder's UIDVALIDITY and the UID. Attachment and
+/// draft ids are these.
+fn message_key(folder: &str, validity: u32, uid: u32) -> String {
+    let hex: String = folder.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("{hex}.{validity}.{uid}")
+}
+
+fn parse_key(key: &str) -> Result<(String, u32, u32)> {
+    let mut parts = key.split('.');
+    let (Some(hex), Some(validity), Some(uid), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        bail!("unexpected message id");
+    };
+    let folder = from_hex(hex).context("unexpected message id")?;
+    if !folder_name_ok(&folder) {
+        bail!("unexpected message id");
+    }
+    Ok((
+        folder,
+        validity.parse().context("unexpected message id")?,
+        uid.parse().context("unexpected message id")?,
+    ))
+}
+
+fn from_hex(hex: &str) -> Option<String> {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) || hex.len() > 1000 {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect();
+    String::from_utf8(bytes?).ok()
+}
+
+/// A folder name the server gave (or one built here) that is safe to put in a command:
+/// no line breaks or other control characters.
+fn folder_name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 1000 && !name.chars().any(char::is_control)
+}
+
+/// What a listed folder is for, from its special-use attributes first, then its name.
+/// `None` for one that is not a folder of its own: not selectable, or one that shows
+/// messages kept elsewhere again (Gmail's Starred and Important; All Mail elsewhere than
+/// on Gmail, where it is `Role::All`). On Gmail an "Archive" folder is a label like any
+/// other: Done is what is in no other mailbox, as Gmail has it.
+/// A folder's role, or None for one that is not a folder of mail (`folder_role`), without
+/// a hierarchy: a name is taken whole.
+#[cfg(test)]
+fn role_of(name: &str, attributes: &[imap_proto::NameAttribute<'_>], gmail: bool) -> Option<Role> {
+    folder_role(name, None, attributes, gmail).map(|(role, _)| role)
+}
+
+/// A folder's role, and whether the server flagged it for that role (SPECIAL-USE) rather
+/// than its name saying so (`role_by_name`); None for one that is not a folder of mail.
+/// `delimiter` is the server's hierarchy separator, None when it has none.
+fn folder_role(
+    name: &str,
+    delimiter: Option<&str>,
+    attributes: &[imap_proto::NameAttribute<'_>],
+    gmail: bool,
+) -> Option<(Role, bool)> {
+    use imap_proto::NameAttribute as A;
+    let extension = |wanted: &str| {
+        attributes
+            .iter()
+            .any(|a| matches!(a, A::Extension(e) if e.eq_ignore_ascii_case(wanted)))
+    };
+    if attributes.iter().any(|a| matches!(a, A::NoSelect)) || extension("\\NonExistent") {
+        return None;
+    }
+    if name.eq_ignore_ascii_case("INBOX") {
+        return Some((Role::Inbox, true));
+    }
+    // Gmail's Important (RFC 8457's \Important) only shows mail kept elsewhere; on other
+    // servers it can be a real folder.
+    if gmail && extension("\\Important") {
+        return None;
+    }
+    let special = attributes.iter().find_map(|a| match a {
+        // Gmail's All Mail: where Done, All Mail and search read from (`Role::All`).
+        A::All if gmail => Some(Some(Role::All)),
+        A::Sent => Some(Some(Role::Sent)),
+        A::Drafts => Some(Some(Role::Drafts)),
+        A::Trash => Some(Some(Role::Trash)),
+        A::Junk => Some(Some(Role::Junk)),
+        A::Archive => Some(Some(Role::Archive)),
+        A::All | A::Flagged => Some(None),
+        _ => None,
+    });
+    match special {
+        Some(role) => role.map(|role| (role, true)),
+        None => Some(match role_by_name(name, delimiter) {
+            Role::Archive if gmail => (Role::Label, false),
+            role => (role, false),
+        }),
+    }
+}
+
+/// One folder per role, the rest labels: the first the server flags for it (SPECIAL-USE),
+/// else the first whose name says so. A folder the server flags is never passed over for
+/// one that is only named like it.
+fn one_per_role(found: Vec<(Folder, bool)>) -> Vec<Folder> {
+    let mut taken: HashMap<Role, usize> = HashMap::new();
+    for want_flagged in [true, false] {
+        for (at, (folder, flagged)) in found.iter().enumerate() {
+            if *flagged == want_flagged && folder.role != Role::Label {
+                taken.entry(folder.role).or_insert(at);
+            }
+        }
+    }
+    found
+        .into_iter()
+        .enumerate()
+        .map(|(at, (mut folder, _))| {
+            if folder.role != Role::Label && taken.get(&folder.role) != Some(&at) {
+                folder.role = Role::Label;
+            }
+            folder
+        })
+        .collect()
+}
+
+/// Zoho's own folders that are not mail of the user's to sort: message templates, and the
+/// snoozed mail Zoho brings back by itself (Nimbra snoozes its own way).
+fn zoho_own_folder(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Templates") || name.eq_ignore_ascii_case("Snoozed")
+}
+
+/// On a server that keeps each message in one folder (`Client::folders_only`), what a
+/// label change is: into a label is out of the inbox, Archive and any other label the
+/// thread is in (a move, to one label at most), and out of a label with nowhere else
+/// asked for is back into the inbox. `current` is the folders the thread's messages are
+/// in now.
+fn one_folder_change(
+    mut add: Vec<Folder>,
+    mut remove: Vec<Folder>,
+    current: &[Folder],
+    inbox: Option<&Folder>,
+) -> (Vec<Folder>, Vec<Folder>) {
+    if let Some(target) = add.iter().find(|f| f.role == Role::Label).cloned() {
+        add.retain(|f| f.role != Role::Label || f.name == target.name);
+        for folder in current {
+            let from = matches!(folder.role, Role::Inbox | Role::Archive | Role::Label);
+            if from && folder.name != target.name && !remove.iter().any(|f| f.name == folder.name) {
+                remove.push(folder.clone());
+            }
+        }
+    } else if add.is_empty()
+        && !remove.is_empty()
+        && remove.iter().all(|f| f.role == Role::Label)
+        && let Some(inbox) = inbox
+    {
+        add.push(inbox.clone());
+    }
+    (add, remove)
+}
+
+/// A folder's role by its name, for a server that flags none (no SPECIAL-USE): only a
+/// folder at the top, or right inside INBOX (`INBOX.Trash`, as some servers keep them). One
+/// of the user's own folders deeper down is theirs, whatever its name: an "Archive" kept
+/// inside "My Folders" (as an account moved from Outlook brings) is not the account's
+/// Archive, and Done showed it.
+fn role_by_name(name: &str, delimiter: Option<&str>) -> Role {
+    let parts: Vec<&str> = match delimiter.filter(|d| !d.is_empty()) {
+        Some(delimiter) => name.split(delimiter).collect(),
+        None => vec![name],
+    };
+    let top = match parts.as_slice() {
+        [_] => true,
+        [first, _] => first.eq_ignore_ascii_case("INBOX"),
+        _ => false,
+    };
+    if !top {
+        return Role::Label;
+    }
+    let last = parts.last().copied().unwrap_or(name).to_ascii_lowercase();
+    match last.as_str() {
+        "sent" | "sent items" | "sent messages" | "sent mail" => Role::Sent,
+        "drafts" | "draft" => Role::Drafts,
+        "trash" | "deleted items" | "deleted messages" | "bin" => Role::Trash,
+        "junk" | "spam" | "junk e-mail" | "junk email" | "bulk mail" => Role::Junk,
+        "archive" | "archives" | "archived" => Role::Archive,
+        _ => Role::Label,
+    }
+}
+
+/// An IMAP quoted string, refusing what cannot be in one.
+fn quote(text: &str) -> Result<String> {
+    if text.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+        bail!("That cannot be searched for.");
+    }
+    Ok(format!(
+        "\"{}\"",
+        text.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+/// IMAP SEARCH criteria for a search (`query`): from:, to:, cc:, bcc:, with: (From, To or
+/// Cc), subject:, is:unread, is:read, is:starred, has:attachment, filename: (a message with
+/// files that has the name in it), dates (the day it arrived), words and phrases (in the
+/// text), each of them left out with NOT, either of two with OR. `in:` is where it looks
+/// (`search_places`). A group with a word IMAP has nothing for (Gmail's own) is left out,
+/// so more is found, never less; `None` when nothing is left and no folder was named
+/// (`ALL` when one was: everything there).
+fn imap_criteria(query: &Query, today: chrono::NaiveDate) -> Result<Option<String>> {
+    let key = |what: &What| -> Result<Option<String>> {
+        let date = |key: &str, when: &crate::query::When| {
+            when.day(today)
+                .map(|day| format!("{key} {}", day.format("%-d-%b-%Y")))
+        };
+        Ok(Some(match what {
+            What::Text(text) => format!("TEXT {}", quote(text)?),
+            What::From(v) => format!("FROM {}", quote(v)?),
+            What::To(v) => format!("TO {}", quote(v)?),
+            What::Cc(v) => format!("CC {}", quote(v)?),
+            What::Bcc(v) => format!("BCC {}", quote(v)?),
+            What::Subject(v) => format!("SUBJECT {}", quote(v)?),
+            // From, To or Cc: IMAP's OR takes two keys, so two of them nest.
+            What::With(address) => {
+                let address = quote(address)?;
+                format!("OR OR FROM {address} TO {address} CC {address}")
+            }
+            What::Is(Flag::Unread) => "UNSEEN".to_string(),
+            What::Is(Flag::Read) => "SEEN".to_string(),
+            What::Is(Flag::Starred) => "FLAGGED".to_string(),
+            // IMAP has no criterion for it: a message with files is multipart/mixed.
+            What::Attachment => ATTACHED.to_string(),
+            What::Filename(name) => format!("({ATTACHED} TEXT {})", quote(name)?),
+            // As IMAP writes dates (1-Feb-2026).
+            What::Since(when) => return Ok(date("SINCE", when)),
+            What::Before(when) => return Ok(date("BEFORE", when)),
+            What::In(_) | What::Gmail(_) => return Ok(None),
+        }))
+    };
+    let mut parts = Vec::new();
+    'groups: for group in &query.groups {
+        let mut keys = Vec::new();
+        for term in &group.0 {
+            let Some(found) = key(&term.what)? else {
+                continue 'groups;
+            };
+            keys.push(if term.not {
+                format!("NOT {found}")
+            } else {
+                found
+            });
+        }
+        // Either of several: OR takes two, so they nest.
+        if let Some(either) = keys
+            .into_iter()
+            .rev()
+            .reduce(|right, left| format!("OR {left} {right}"))
+        {
+            parts.push(either);
+        }
+    }
+    Ok(if !parts.is_empty() {
+        Some(parts.join(" "))
+    } else {
+        query.has_place().then(|| "ALL".to_string())
+    })
+}
+
+/// What tells a message with files attached (`imap_criteria`).
+const ATTACHED: &str = "HEADER Content-Type \"multipart/mixed\"";
+
+/// A search on Gmail's own IMAP servers: Gmail's search words (`Query::gmail`, or the
+/// app's own), through its X-GM-RAW criterion. Each run of spaces or line breaks is one
+/// space, so no line break reaches the command.
+fn gmail_search(query: &str) -> Result<String> {
+    let query = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    if query.is_empty() || query.len() > 2 * crate::query::MAX_LEN {
+        bail!("Type something to search for.");
+    }
+    Ok(format!("X-GM-RAW {}", quote(&query)?))
+}
+
+/// The Message-ID header of a raw message.
+/// Adds a message to those kept in memory, dropping the oldest past the count or the size.
+fn keep_raw(kept: &mut VecDeque<(String, Arc<Vec<u8>>)>, key: &str, raw: Arc<Vec<u8>>) {
+    kept.push_back((key.to_string(), raw));
+    let mut size: usize = kept.iter().map(|(_, raw)| raw.len()).sum();
+    while kept.len() > RAW_KEPT || (kept.len() > 1 && size > RAW_KEPT_BYTES) {
+        if let Some((_, oldest)) = kept.pop_front() {
+            size -= oldest.len();
+        }
+    }
+}
+
+fn header_message_id(raw: &[u8]) -> Option<String> {
+    crate::mime::headers(raw)
+        .map(|h| h.message_id)
+        .filter(|id| crate::mail::is_message_id(id))
+}
+
+/// Modified UTF-7 (RFC 3501 5.1.3), the form folder names take on the wire.
+fn encode_utf7(text: &str) -> String {
+    use base64::Engine as _;
+    let engine = base64::engine::general_purpose::STANDARD_NO_PAD;
+    let mut out = String::new();
+    let mut pending: Vec<u16> = Vec::new();
+    let flush = |pending: &mut Vec<u16>, out: &mut String| {
+        if pending.is_empty() {
+            return;
+        }
+        let bytes: Vec<u8> = pending.iter().flat_map(|u| u.to_be_bytes()).collect();
+        out.push('&');
+        out.push_str(&engine.encode(bytes).replace('/', ","));
+        out.push('-');
+        pending.clear();
+    };
+    for c in text.chars() {
+        if (' '..='~').contains(&c) {
+            flush(&mut pending, &mut out);
+            if c == '&' {
+                out.push_str("&-");
+            } else {
+                out.push(c);
+            }
+        } else {
+            let mut units = [0u16; 2];
+            pending.extend_from_slice(c.encode_utf16(&mut units));
+        }
+    }
+    flush(&mut pending, &mut out);
+    out
+}
+
+fn decode_utf7(text: &str) -> String {
+    use base64::Engine as _;
+    let engine = base64::engine::general_purpose::STANDARD_NO_PAD;
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let Some(end) = after.find('-') else {
+            out.push_str(&rest[at..]);
+            return out;
+        };
+        let encoded = &after[..end];
+        if encoded.is_empty() {
+            out.push('&');
+        } else {
+            match engine.decode(encoded.replace(',', "/")) {
+                Ok(bytes) if bytes.len().is_multiple_of(2) => {
+                    let units: Vec<u16> = bytes
+                        .chunks(2)
+                        .map(|p| u16::from_be_bytes([p[0], p[1]]))
+                        .collect();
+                    out.push_str(&String::from_utf16_lossy(&units));
+                }
+                _ => out.push_str(&rest[at..at + 1 + end + 1]),
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Checks that an account's IMAP server takes its password (or token), for setting it up. The mail
+/// is not looked at.
+pub fn check_login(servers: &Servers, credential: Credential) -> Result<()> {
+    let client = Client::new(String::new(), String::new(), servers.clone(), credential);
+    let mut connection = client.open()?;
+    let _ = connection.session.logout();
+    Ok(())
+}
+
+impl From<SignedOut> for MayHaveArrived {
+    fn from(_: SignedOut) -> Self {
+        MayHaveArrived
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_token_is_a_cursor_or_an_earlier_versions_offset() {
+        assert_eq!(PageFrom::parse("150").unwrap(), PageFrom::Offset(150));
+        let id = "0123456789abcdef01234567";
+        let token = format!("a1700000000000:{id}");
+        assert_eq!(
+            PageFrom::parse(&token).unwrap(),
+            PageFrom::After((1_700_000_000_000, id.to_string()))
+        );
+        for bad in [
+            "a",
+            "a12",
+            "a12:not-a-thread",
+            "ax:0123456789abcdef01234567",
+            "-1",
+        ] {
+            assert!(PageFrom::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_search_anywhere_keeps_its_own_total() {
+        // Totals are kept under the search as `Query` writes it, `in:anywhere` with it.
+        let key = |text: &str| Query::parse(text).unwrap().to_string();
+        assert_ne!(key("x11 in:anywhere"), key("x11"));
+        assert_eq!(
+            search_criteria("x11 in:anywhere").unwrap(),
+            search_criteria("x11").unwrap()
+        );
+    }
+
+    /// An attempt that answers `value` after `ms`, or fails.
+    fn after(ms: u64, value: Result<u32, &'static str>) -> impl Fn() -> Result<u32> + Send + Sync {
+        move || {
+            std::thread::sleep(Duration::from_millis(ms));
+            value.map_err(|e| anyhow!(e))
+        }
+    }
+
+    #[test]
+    fn a_quick_sign_in_is_not_hedged() {
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = tries.clone();
+        let answer = hedged(Duration::from_millis(200), move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(7)
+        });
+        assert_eq!(answer.unwrap(), 7);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_hung_sign_in_loses_to_a_second() {
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = tries.clone();
+        let started = Instant::now();
+        let answer = hedged(Duration::from_millis(50), move || {
+            // The first hangs, the second answers at once.
+            let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(if n == 0 { 2000 } else { 0 }));
+            Ok(n as u32)
+        });
+        assert_eq!(answer.unwrap(), 1);
+        assert!(started.elapsed() < Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn a_failed_first_sign_in_comes_back_at_once() {
+        let started = Instant::now();
+        let answer = hedged(Duration::from_millis(500), after(0, Err("refused")));
+        assert_eq!(answer.unwrap_err().to_string(), "refused");
+        assert!(started.elapsed() < Duration::from_millis(400));
+    }
+
+    #[test]
+    fn a_hedge_that_fails_waits_for_the_other() {
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = tries.clone();
+        let answer = hedged(Duration::from_millis(50), move || {
+            // The first is slow but signs in; the second fails at once.
+            let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                std::thread::sleep(Duration::from_millis(200));
+                Ok(1)
+            } else {
+                Err(anyhow!("refused"))
+            }
+        });
+        assert_eq!(answer.unwrap(), 1);
+    }
+
+    /// A session signed in over `Scripted`, answering with `after` from then on.
+    fn scripted_session(after: &str) -> ::imap::Session<Scripted> {
+        scripted(after).0
+    }
+
+    /// `scripted_session`, and what it is sent.
+    fn scripted(after: &str) -> (::imap::Session<Scripted>, Arc<Mutex<Vec<u8>>>) {
+        let servers = Servers {
+            username: "ana@icloud.com".into(),
+            imap: crate::servers::Server::new("imap.mail.me.com", 143, Security::StartTls),
+            smtp: crate::servers::Server::new("smtp.mail.me.com", 587, Security::StartTls),
+        };
+        let answers = format!(
+            "* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\na1 OK done\r\n+ \r\na2 OK done\r\n{after}"
+        );
+        let sent = Arc::<Mutex<Vec<u8>>>::default();
+        let stream = Scripted {
+            answers: std::io::Cursor::new(answers.into_bytes()),
+            sent: sent.clone(),
+        };
+        let session = sign_in(&servers, &Secret::Password("pw".into()), "acct", stream).unwrap();
+        (session, sent)
+    }
+
+    #[test]
+    fn a_select_answered_after_news_of_a_messages_flags_still_selects() {
+        // Marked read on another connection: the server tells of it before the SELECT's
+        // own reply, which the imap crate does not read, so the folder is selected again.
+        let selected =
+            "* 7 EXISTS\r\n* OK [UIDVALIDITY 42] UIDs valid\r\n* OK [UIDNEXT 1510] next\r\n";
+        let (mut session, sent) = scripted(&format!(
+            "* 5 FETCH (UID 1508 MODSEQ (409231937005155) FLAGS (\\Seen))\r\n{selected}a3 OK [READ-WRITE] done\r\n\
+             {selected}a4 OK [READ-WRITE] done\r\n"
+        ));
+        let mailbox = select_folder(&mut session, "Junk").unwrap();
+        assert_eq!(mailbox.exists, 7);
+        assert_eq!(mailbox.uid_validity, Some(42));
+        assert_eq!(
+            sent_after_sign_in(&sent),
+            "a3 SELECT \"Junk\"\na4 SELECT \"Junk\""
+        );
+
+        // A folder the server refuses is an error, as before, and asked once.
+        let (mut session, sent) = scripted("a3 NO [NONEXISTENT] no such folder\r\n");
+        assert!(select_folder(&mut session, "Junk").is_err());
+        assert_eq!(sent_after_sign_in(&sent), "a3 SELECT \"Junk\"");
+    }
+
+    #[test]
+    fn what_is_gone_from_an_imap_server_does_not_say_gmail() {
+        let error = anyhow!(crate::mail::Answered::gone(
+            "That message is not here any more."
+        ));
+        assert_eq!(error.to_string(), "That message is not here any more.");
+        assert!(crate::mail::is_gone(&error));
+    }
+
+    #[test]
+    fn a_messages_body_is_found_past_news_of_its_flags() {
+        // The flags it was just given come first, in a reply with no body.
+        let mut session = scripted_session(
+            "* 5 FETCH (UID 1508 MODSEQ (409231937005155) FLAGS (\\Seen))\r\n\
+             * 5 FETCH (UID 1508 BODY[] {5}\r\nHello)\r\na3 OK done\r\n",
+        );
+        let fetched = session.uid_fetch("1508", "(UID BODY.PEEK[])").unwrap();
+        assert_eq!(body_of(&fetched, 1508).as_deref(), Some(&b"Hello"[..]));
+        assert_eq!(body_of(&fetched, 1507), None);
+    }
+
+    #[test]
+    fn icloud_parts_without_a_transfer_encoding_are_read() {
+        // iCloud sends NIL for the encoding of a part with no Content-Transfer-Encoding
+        // header; the patched imap-proto reads it as 7bit instead of failing the FETCH.
+        let mut session = scripted_session(
+            "* 14 FETCH (UID 439 BODYSTRUCTURE (\"text\" \"html\" (\"CHARSET\" \"iso-8859-1\") NIL NIL NIL 7139 85 NIL NIL NIL NIL))\r\na3 OK done\r\n",
+        );
+        let fetched = session.uid_fetch("439", "BODYSTRUCTURE").unwrap();
+        assert_eq!(fetched.len(), 1);
+        assert!(fetched.iter().next().unwrap().bodystructure().is_some());
+    }
+
+    /// What a scripted session was sent after signing in.
+    fn sent_after_sign_in(sent: &Arc<Mutex<Vec<u8>>>) -> String {
+        let sent = String::from_utf8(sent.lock().unwrap().clone()).unwrap();
+        sent.lines().skip(3).collect::<Vec<_>>().join("\n")
+    }
+
+    /// A FETCH answer: `(sequence number, UID)` each.
+    fn uid_answers(tag: &str, pairs: impl IntoIterator<Item = (u32, u32)>) -> String {
+        let mut answer: String = pairs
+            .into_iter()
+            .map(|(seq, uid)| format!("* {seq} FETCH (UID {uid})\r\n"))
+            .collect();
+        answer.push_str(&format!("{tag} OK done\r\n"));
+        answer
+    }
+
+    #[test]
+    fn a_large_folders_newest_are_asked_by_position_not_by_listing_every_uid() {
+        // 431,892 messages: only the last 300 positions are asked for, never SEARCH ALL.
+        let exists = 431_892;
+        let answer = uid_answers("a3", (exists - 299..=exists).map(|seq| (seq, seq + 1000)));
+        let (mut session, sent) = scripted(&answer);
+        let (uids, whole) = newest_uids(&mut session, exists, exists + 1001, 300).unwrap();
+        assert_eq!(uids.len(), 300);
+        assert_eq!(uids.first(), Some(&(exists - 299 + 1000)));
+        assert!(uids.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(!whole);
+        let sent = sent_after_sign_in(&sent);
+        assert!(sent.contains("FETCH 431593:* UID"), "{sent}");
+        assert!(!sent.contains("SEARCH"), "{sent}");
+
+        // A message that came after the SELECT is left for the next look.
+        let mut session = scripted_session(&uid_answers("a3", [(1, 10), (2, 11), (3, 12)]));
+        let (uids, whole) = newest_uids(&mut session, 2, 12, 300).unwrap();
+        assert_eq!(uids, [10, 11]);
+        assert!(whole);
+
+        // An empty folder asks nothing.
+        let (mut session, sent) = scripted("");
+        assert_eq!(
+            newest_uids(&mut session, 0, 1, 300).unwrap(),
+            (vec![], true)
+        );
+        assert_eq!(sent_after_sign_in(&sent), "");
+    }
+
+    #[test]
+    fn older_messages_are_asked_by_the_position_of_the_oldest_known() {
+        // UID 5000 is at 2000: the 100 before it, by position.
+        let mut answers = uid_answers("a3", [(2000, 5000)]);
+        answers.push_str(&uid_answers(
+            "a4",
+            (1900..=2000).map(|seq| (seq, seq + 3000)),
+        ));
+        let (mut session, sent) = scripted(&answers);
+        let (uids, whole) = uids_before(&mut session, 5000, 100).unwrap();
+        assert_eq!(uids.len(), 100);
+        assert_eq!(uids.first(), Some(&4900));
+        assert_eq!(uids.last(), Some(&4999));
+        assert!(!whole);
+        let sent = sent_after_sign_in(&sent);
+        assert!(sent.contains("UID FETCH 5000 UID"), "{sent}");
+        assert!(sent.contains("FETCH 1900:2000 UID"), "{sent}");
+        assert!(!sent.contains("SEARCH"), "{sent}");
+
+        // Near the start: what is left, and that it is all.
+        let mut answers = uid_answers("a3", [(3, 30)]);
+        answers.push_str(&uid_answers("a4", [(1, 10), (2, 20), (3, 30)]));
+        let mut session = scripted_session(&answers);
+        assert_eq!(
+            uids_before(&mut session, 30, 100).unwrap(),
+            (vec![10, 20], true)
+        );
+
+        // The first message: nothing older, one command.
+        let mut session = scripted_session(&uid_answers("a3", [(1, 30)]));
+        assert_eq!(uids_before(&mut session, 30, 100).unwrap(), (vec![], true));
+    }
+
+    #[test]
+    fn older_messages_are_searched_by_uid_when_the_oldest_known_went() {
+        // UID 50 went: SEARCH for what is below it.
+        let mut answers = uid_answers("a3", []);
+        answers.push_str("* SEARCH 10 20 30 40\r\na4 OK done\r\n");
+        let (mut session, sent) = scripted(&answers);
+        assert_eq!(
+            uids_before(&mut session, 50, 3).unwrap(),
+            (vec![20, 30, 40], false)
+        );
+        assert!(sent_after_sign_in(&sent).contains("UID SEARCH UID 1:49"));
+
+        // It moved between the two asks (one before it went): searched, not trusted.
+        let mut answers = uid_answers("a3", [(5, 50)]);
+        answers.push_str(&uid_answers("a4", [(3, 30), (4, 50), (5, 60)]));
+        answers.push_str("* SEARCH 10 30\r\na5 OK done\r\n");
+        let mut session = scripted_session(&answers);
+        assert_eq!(
+            uids_before(&mut session, 50, 3).unwrap(),
+            (vec![10, 30], true)
+        );
+    }
+
+    #[test]
+    fn a_changedsince_answer_short_of_highestmodseq_is_not_trusted() {
+        let answer = |reply: &str| {
+            scripted_session(&format!("{reply}a3 OK done\r\n"))
+                .uid_fetch("1:*", "(UID FLAGS) (CHANGEDSINCE 10)")
+                .unwrap()
+        };
+        let reaching = answer("* 1 FETCH (UID 5 FLAGS (\\Seen) MODSEQ (12))\r\n");
+        assert!(!falls_short(&reaching, 12));
+        assert!(falls_short(&reaching, 13), "a change left out");
+        assert!(falls_short(&answer(""), 12), "nothing, though it moved");
+    }
+
+    #[test]
+    fn a_reply_that_cannot_be_read_breaks_the_connection_but_is_not_being_offline() {
+        // The imap crate reports a reply it cannot parse as a BYE.
+        let mut session = scripted_session("* 14 FETCH (UID 1 BODY (((\r\na3 OK done\r\n");
+        let Err(error) = session.uid_fetch("1", "BODY") else {
+            panic!("an unreadable reply was read");
+        };
+        let error = anyhow::Error::new(error);
+        assert!(matches!(
+            error.downcast_ref::<::imap::Error>(),
+            Some(::imap::Error::Bye(_))
+        ));
+        assert!(broken(&error));
+        assert!(!unreachable(&error));
+        for gone in [
+            anyhow::Error::new(::imap::Error::ConnectionLost),
+            anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        ] {
+            assert!(broken(&gone) && unreachable(&gone));
+        }
+    }
+
+    #[test]
+    fn a_message_that_cannot_be_read_is_passed_over_and_the_rest_load() {
+        // A server whose parts outline of 7 cannot be read, and whose 9 cannot be read at
+        // all: every reply naming either fails whole, as the imap crate's does.
+        let unreadable_with = |query: &str, uid: u32| uid == 9 || (uid == 7 && query == "FULL");
+        let mut asked: Vec<(Vec<u32>, String)> = Vec::new();
+        let mut read: Vec<(u32, String)> = Vec::new();
+        let mut passed: Vec<u32> = Vec::new();
+        let uids: Vec<u32> = (1..=10).collect();
+        readable(
+            &uids,
+            "FULL",
+            Some("PLAIN"),
+            &mut |uids, query| {
+                asked.push((uids.to_vec(), query.to_string()));
+                if uids.iter().any(|&uid| unreadable_with(query, uid)) {
+                    return Ok(Some(::imap::Error::ConnectionLost));
+                }
+                read.extend(uids.iter().map(|&uid| (uid, query.to_string())));
+                Ok(None)
+            },
+            &mut |uid, _| passed.push(uid),
+        )
+        .unwrap();
+        // All of them plain after the whole batch failed, 9 alone passed over.
+        assert_eq!(passed, [9]);
+        let mut loaded: Vec<u32> = read.iter().map(|(uid, _)| *uid).collect();
+        loaded.sort_unstable();
+        assert_eq!(loaded, [1, 2, 3, 4, 5, 6, 7, 8, 10]);
+        assert!(read.iter().all(|(_, query)| query == "PLAIN"));
+        // Asked: the batch, the batch plain, then halves down to 9 (a few, not one by one).
+        assert_eq!(asked[0], (uids.clone(), "FULL".to_string()));
+        assert_eq!(asked[1], (uids, "PLAIN".to_string()));
+        assert!(asked.len() <= 2 + 2 * 4, "asked {} times", asked.len());
+
+        // Any other error ends it at once.
+        let mut calls = 0;
+        let failed = readable(
+            &[1, 2, 3],
+            "FULL",
+            Some("PLAIN"),
+            &mut |_, _| {
+                calls += 1;
+                Err(anyhow!("timed out"))
+            },
+            &mut |_, _| {},
+        );
+        assert!(failed.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn a_reply_that_cannot_be_read_is_told_from_a_server_hanging_up() {
+        let mut session = scripted_session("* 14 FETCH (UID 1 BODY (((\r\na3 OK done\r\n");
+        let Err(error) = session.uid_fetch("1", "BODY") else {
+            panic!("the reply was read");
+        };
+        assert!(unreadable(&error));
+        let mut session = scripted_session("a3 BYE [UNAVAILABLE] Server shutting down\r\n");
+        let Err(error) = session.uid_fetch("1", "BODY") else {
+            panic!("the reply was read");
+        };
+        assert!(matches!(error, ::imap::Error::Bye(_)));
+        assert!(!unreadable(&error));
+    }
+
+    #[test]
+    fn a_search_total_stands_for_the_same_search_while_fresh() {
+        let at = Instant::now();
+        let mut totals = SearchTotals::default();
+        totals.keep("TEXT \"budget\"".into(), 5, at);
+        assert_eq!(totals.total("TEXT \"budget\"", at), Some(5));
+        assert_eq!(
+            totals.total("TEXT \"budget\"", at + SEARCH_TOTAL_FRESH),
+            Some(5)
+        );
+        // Another search, or the same one too late: counted again.
+        assert_eq!(totals.total("TEXT \"budgets\"", at), None);
+        assert_eq!(
+            totals.total(
+                "TEXT \"budget\"",
+                at + SEARCH_TOTAL_FRESH + Duration::from_secs(1)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn an_older_search_ending_later_keeps_the_newer_searchs_total() {
+        let at = Instant::now();
+        let mut totals = SearchTotals::default();
+        // "plan" is typed after "pla", but "pla"'s search ends last.
+        totals.keep("TEXT \"plan\"".into(), 3, at);
+        totals.keep("TEXT \"pla\"".into(), 9, at + Duration::from_millis(50));
+        assert_eq!(totals.total("TEXT \"plan\"", at), Some(3));
+        assert_eq!(totals.total("TEXT \"pla\"", at), Some(9));
+        // The same search again: the freshest total replaces the one kept.
+        totals.keep("TEXT \"plan\"".into(), 4, at + Duration::from_secs(1));
+        assert_eq!(totals.total("TEXT \"plan\"", at), Some(4));
+        assert_eq!(totals.kept.len(), 2);
+        // Past `SEARCH_TOTALS_KEPT`, the oldest goes ("pla"), the rest stay.
+        for (n, words) in ["a", "b", "c"].into_iter().enumerate() {
+            totals.keep(words.into(), n, at + Duration::from_secs(2));
+        }
+        assert_eq!(totals.kept.len(), SEARCH_TOTALS_KEPT);
+        assert_eq!(totals.total("TEXT \"pla\"", at), None);
+        assert_eq!(totals.total("TEXT \"plan\"", at), Some(4));
+        assert_eq!(totals.total("c", at), Some(2));
+    }
+
+    #[test]
+    fn an_empty_search_counts_nothing_without_a_command() {
+        // The client cannot connect: any command would fail.
+        let c = offline_client();
+        for query in ["", "   ", "from:", "category:social"] {
+            assert_eq!(c.search_count(query).unwrap(), Some(SearchCount::NONE));
+        }
+    }
+
+    #[test]
+    fn kept_raw_messages_stay_under_the_size_budget() {
+        let mut kept = VecDeque::new();
+        for n in 0..4 {
+            keep_raw(
+                &mut kept,
+                &n.to_string(),
+                Arc::new(vec![0; RAW_KEPT_BYTES / 3]),
+            );
+        }
+        let size: usize = kept.iter().map(|(_, raw)| raw.len()).sum();
+        assert!(size <= RAW_KEPT_BYTES, "{size}");
+    }
+
+    #[test]
+    fn the_newest_raw_message_is_kept_even_when_larger_than_the_budget() {
+        let mut kept = VecDeque::new();
+        keep_raw(&mut kept, "old", Arc::new(vec![0; 10]));
+        keep_raw(&mut kept, "big", Arc::new(vec![0; RAW_KEPT_BYTES + 1]));
+        let keys: Vec<_> = kept.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(keys, ["big"]);
+    }
+
+    /// A server that answers with what it was given, keeping what it is sent where the test
+    /// can see it after the stream is gone.
+    struct Scripted {
+        answers: std::io::Cursor<Vec<u8>>,
+        sent: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for Scripted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.answers.read(buf)
+        }
+    }
+
+    impl Write for Scripted {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.sent.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn scripted_sign_in(answers: &str, secret: &Secret) -> (Result<()>, String) {
+        // STARTTLS servers: no greeting is read here (`starttls` read it).
+        let servers = Servers {
+            username: "ana@outlook.com".into(),
+            imap: crate::servers::Server::new("imap.example.com", 143, Security::StartTls),
+            smtp: crate::servers::Server::new("smtp.example.com", 587, Security::StartTls),
+        };
+        scripted_sign_in_to(&servers, answers, secret)
+    }
+
+    fn scripted_sign_in_to(
+        servers: &Servers,
+        answers: &str,
+        secret: &Secret,
+    ) -> (Result<()>, String) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let stream = Scripted {
+            answers: std::io::Cursor::new(answers.as_bytes().to_vec()),
+            sent: sent.clone(),
+        };
+        let result = sign_in(servers, secret, "acct", stream).map(|_| ());
+        let sent = String::from_utf8(sent.lock().unwrap().clone()).unwrap();
+        (result, sent)
+    }
+
+    #[test]
+    fn a_token_signs_in_with_authenticate_xoauth2() {
+        use base64::Engine as _;
+        let b64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+        const CAPS: &str = "* CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=XOAUTH2\r\na1 OK done\r\n";
+        let token = Secret::Bearer("EwBtoken".into());
+        let initial = b64("user=ana@outlook.com\x01auth=Bearer EwBtoken\x01\x01");
+
+        // Both forms of the empty challenge, "+ " and "+".
+        for go_ahead in ["+ \r\n", "+\r\n"] {
+            let (result, sent) = scripted_sign_in(
+                &format!("{CAPS}{go_ahead}a2 OK AUTHENTICATE completed.\r\n"),
+                &token,
+            );
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(
+                sent,
+                format!("a1 CAPABILITY\r\na2 AUTHENTICATE XOAUTH2\r\n{initial}\r\n")
+            );
+        }
+
+        // Refused: the JSON challenge is answered with an empty line, then NO is SignedOut.
+        let challenge = b64(r#"{"status":"401","schemes":"Bearer","scope":"x"}"#);
+        let (result, sent) = scripted_sign_in(
+            &format!("{CAPS}+ \r\n+ {challenge}\r\na2 NO AUTHENTICATE failed.\r\n"),
+            &token,
+        );
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<SignedOut>()
+                .is_some_and(|e| e.account == "acct")
+        );
+        assert!(sent.ends_with(&format!("{initial}\r\n\r\n")), "{sent:?}");
+        assert!(!format!("{error:#}").contains("EwBtoken"));
+
+        // Not offered: nothing is sent but the question.
+        let (result, sent) = scripted_sign_in(
+            "* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\na1 OK done\r\n",
+            &token,
+        );
+        assert!(result.is_err_and(|e| !e.is::<SignedOut>()));
+        assert_eq!(sent, "a1 CAPABILITY\r\n");
+
+        // A password still goes with PLAIN.
+        let (result, sent) = scripted_sign_in(
+            &format!("{CAPS}+ \r\na2 OK done\r\n"),
+            &Secret::Password("pw".into()),
+        );
+        assert!(result.is_ok());
+        assert!(
+            sent.contains("AUTHENTICATE PLAIN") && sent.contains(&b64("\0ana@outlook.com\0pw"))
+        );
+    }
+
+    #[test]
+    fn a_greeting_that_says_its_capabilities_is_not_asked_again() {
+        assert_eq!(
+            greeting_abilities(
+                b"* OK [CAPABILITY IMAP4rev1 SASL-IR auth=PLAIN] Dovecot ready.\r\n"
+            ),
+            Some(vec![
+                "IMAP4REV1".into(),
+                "SASL-IR".into(),
+                "AUTH=PLAIN".into()
+            ])
+        );
+        assert_eq!(
+            greeting_abilities(b"* OK Gimap ready for requests\r\n"),
+            None
+        );
+        assert_eq!(greeting_abilities(b"* OK [CAPABILITY ] odd\r\n"), None);
+
+        // Over TLS the greeting is read here: with its capabilities, none is asked, and
+        // with SASL-IR the password goes with the command, one round trip.
+        use base64::Engine as _;
+        let plain = base64::engine::general_purpose::STANDARD.encode("\0ana@example.com\0pw");
+        let servers = Servers {
+            username: "ana@example.com".into(),
+            imap: crate::servers::Server::new("imap.example.com", 993, Security::Tls),
+            smtp: crate::servers::Server::new("smtp.example.com", 587, Security::StartTls),
+        };
+        let (result, sent) = scripted_sign_in_to(
+            &servers,
+            "* OK [CAPABILITY IMAP4rev1 SASL-IR AUTH=PLAIN] ready\r\na1 OK [CAPABILITY IMAP4rev1 IDLE] in\r\n",
+            &Secret::Password("pw".into()),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(sent, format!("a1 AUTHENTICATE PLAIN {plain}\r\n"));
+    }
+
+    #[test]
+    fn capabilities_known_from_before_are_not_asked_again() {
+        let servers = crate::servers::gmail("jo@gmail.com");
+        let known = vec![
+            "IMAP4REV1".to_string(),
+            "AUTH=PLAIN".into(),
+            "SASL-IR".into(),
+        ];
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let stream = Scripted {
+            answers: std::io::Cursor::new(
+                b"* OK Gimap ready\r\na1 OK jo@gmail.com authenticated (Success)\r\n".to_vec(),
+            ),
+            sent: sent.clone(),
+        };
+        let (signed_in, before) = sign_in_knowing(
+            &servers,
+            &Secret::Password("pw".into()),
+            "acct",
+            stream,
+            Some(&known),
+        )
+        .unwrap();
+        drop(signed_in);
+        assert_eq!(before, known);
+        let sent = String::from_utf8(sent.lock().unwrap().clone()).unwrap();
+        assert!(sent.starts_with("a1 AUTHENTICATE PLAIN "), "{sent:?}");
+        assert!(!sent.contains("CAPABILITY"), "{sent:?}");
+
+        // Without SASL-IR, the command and the answer go apart, as before.
+        let (result, sent) = scripted_sign_in(
+            "* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\na1 OK done\r\n+ \r\na2 OK done\r\n",
+            &Secret::Password("pw".into()),
+        );
+        assert!(result.is_ok());
+        assert!(sent.contains("a2 AUTHENTICATE PLAIN\r\n"), "{sent:?}");
+    }
+
+    #[test]
+    fn capability_names_are_kept_in_upper_case() {
+        let (mut session, _) =
+            scripted("* CAPABILITY IMAP4rev1 auth=plain Move IDLE\r\na3 OK done\r\n");
+        let mut names = ability_names(&session.capabilities().unwrap());
+        names.sort();
+        assert_eq!(names, ["AUTH=PLAIN", "IDLE", "IMAP4REV1", "MOVE"]);
+        assert!(can(&names, "move") && !can(&names, "QRESYNC"));
+    }
+
+    const ASP_REQUIRED: &str = "+ \r\na2 NO [ALERT] Application-specific password required: https://support.google.com/accounts/answer/185833 (Failure)\r\n";
+
+    #[test]
+    fn another_server_asking_for_an_app_password_is_only_signed_out() {
+        let caps = "* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\na1 OK done\r\n";
+        let (result, _) = scripted_sign_in(
+            &format!("{caps}{ASP_REQUIRED}"),
+            &Secret::Password("pw".into()),
+        );
+        let error = result.unwrap_err();
+        assert!(error.is::<SignedOut>());
+        assert!(!error.is::<crate::mail::NeedsAppPassword>());
+    }
+
+    #[test]
+    fn gmails_own_password_with_two_step_verification_asks_for_an_app_password() {
+        let caps =
+            "* OK Gimap ready\r\n* CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=XOAUTH2\r\na1 OK done\r\n";
+        let (result, _) = scripted_sign_in_to(
+            &crate::servers::gmail("jo@gmail.com"),
+            &format!("{caps}{ASP_REQUIRED}"),
+            &Secret::Password("typed-secret".into()),
+        );
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::mail::NeedsAppPassword>(),
+            Some(&crate::mail::NeedsAppPassword(
+                crate::mail::AppPasswordProvider::Google
+            )),
+            "{error:#}"
+        );
+        assert!(
+            error
+                .downcast_ref::<SignedOut>()
+                .is_some_and(|e| e.account == "acct")
+        );
+        assert!(!format!("{error:#}").contains("typed-secret"));
+    }
+
+    #[test]
+    fn a_refused_password_to_yahoo_aol_or_icloud_asks_for_an_app_password() {
+        use crate::mail::{AppPasswordProvider, NeedsAppPassword};
+        let caps = "* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\na1 OK done\r\n";
+        for (host, provider) in [
+            ("imap.mail.yahoo.com", AppPasswordProvider::Yahoo),
+            ("imap.aol.com", AppPasswordProvider::Aol),
+            ("imap.mail.me.com", AppPasswordProvider::Apple),
+        ] {
+            let servers = Servers {
+                username: "jo@example.com".into(),
+                imap: crate::servers::Server::new(host, 143, Security::StartTls),
+                smtp: crate::servers::Server::new("smtp.example.com", 587, Security::StartTls),
+            };
+            // Yahoo says no more than this.
+            let (result, _) = scripted_sign_in_to(
+                &servers,
+                &format!(
+                    "{caps}+ \r\na2 NO [AUTHENTICATIONFAILED] AUTHENTICATE Invalid credentials\r\n"
+                ),
+                &Secret::Password("typed-secret".into()),
+            );
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<NeedsAppPassword>(),
+                Some(&NeedsAppPassword(provider)),
+                "{host}"
+            );
+            assert!(
+                error
+                    .downcast_ref::<SignedOut>()
+                    .is_some_and(|e| e.account == "acct")
+            );
+            assert!(!format!("{error:#}").contains("typed-secret"));
+        }
+    }
+
+    #[test]
+    fn a_refused_password_elsewhere_is_only_signed_out() {
+        let caps = "* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\na1 OK done\r\n";
+        for host in ["imap.fastmail.com", "imap.zoho.com", "imap.example.com"] {
+            let servers = Servers {
+                username: "jo@example.com".into(),
+                imap: crate::servers::Server::new(host, 143, Security::StartTls),
+                smtp: crate::servers::Server::new("smtp.example.com", 587, Security::StartTls),
+            };
+            let (result, _) = scripted_sign_in_to(
+                &servers,
+                &format!("{caps}+ \r\na2 NO [AUTHENTICATIONFAILED] Invalid credentials\r\n"),
+                &Secret::Password("pw".into()),
+            );
+            let error = result.unwrap_err();
+            assert!(error.is::<SignedOut>(), "{host}");
+            assert!(!error.is::<crate::mail::NeedsAppPassword>(), "{host}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_app_password_is_only_signed_out() {
+        let caps = "* CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=XOAUTH2\r\na1 OK done\r\n";
+        let (result, _) = scripted_sign_in(
+            &format!("{caps}+ \r\na2 NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)\r\n"),
+            &Secret::Password("wrongwrongwrongw".into()),
+        );
+        let error = result.unwrap_err();
+        assert!(error.is::<SignedOut>());
+        assert!(!error.is::<crate::mail::NeedsAppPassword>());
+    }
+
+    #[test]
+    fn unread_messages_count_as_their_threads() {
+        let entry = |thread: &str| Entry {
+            message_id: format!("<{thread}@x>"),
+            thread: thread.into(),
+            from: Person::default(),
+            to: Vec::new(),
+            cc: Vec::new(),
+            subject: String::new(),
+            timestamp_ms: 0,
+            snippet: String::new(),
+            seen: false,
+            flagged: false,
+            dmarc_domain: None,
+            authenticity: Default::default(),
+            has_attachments: None,
+            labels: None,
+            preview_due: None,
+        };
+        let mut known = Indexed::default();
+        for (uid, thread) in [(3, "a"), (4, "a"), (5, "a"), (7, "b"), (9, "c")] {
+            known.messages.insert(uid, entry(thread));
+        }
+        known.messages.get_mut(&9).unwrap().seen = true;
+        // Indexed: three unread of thread a, one of b (c is read). Two more older than the
+        // index reaches: four threads.
+        assert_eq!(unread_threads(Some(&known), 6), 4);
+        assert_eq!(unread_threads(None, 6), 6);
+    }
+
+    #[test]
+    fn messages_found_count_once_per_thread_and_unindexed_ones_each() {
+        let uids: HashSet<u32> = [1, 2, 3, 4, 5].into();
+        // 1 and 2 are thread a, 3 is b; 4 and 5 are not indexed yet.
+        let thread = |uid: u32| match uid {
+            1 | 2 => Some("a".to_string()),
+            3 => Some("b".to_string()),
+            _ => None,
+        };
+        assert_eq!(threads_of(&uids, thread), 4);
+        assert_eq!(threads_of(&HashSet::new(), thread), 0);
+    }
+
+    #[test]
+    fn without_all_mail_the_folders_are_searched_again_only_when_due() {
+        let every = crate::listing::COUNT_EVERY;
+        let start = Instant::now();
+        let mut kept = ElsewhereKept::default();
+        // Never counted on this connection.
+        assert_eq!(kept.fresh(start, 7, every), None);
+        kept.keep(start, 7, 3);
+        // Soon after, the feed quiet: the last count, nothing searched.
+        assert_eq!(
+            kept.fresh(start + Duration::from_secs(60), 7, every),
+            Some(3)
+        );
+        // The feed brought changes: due.
+        assert_eq!(kept.fresh(start + Duration::from_secs(60), 8, every), None);
+        // Older than the window: due.
+        assert_eq!(kept.fresh(start + every, 7, every), None);
+    }
+
+    #[test]
+    fn without_all_mail_each_labels_folder_is_counted_and_a_thread_in_two_once() {
+        let folder = |name: &str, role: Role| Folder {
+            name: name.into(),
+            role,
+        };
+        let folders = [
+            folder("INBOX", Role::Inbox),
+            folder("[Gmail]/Sent Mail", Role::Sent),
+            folder("Work", Role::Label),
+            folder("Travel", Role::Label),
+            folder("Blocked", Role::Label),
+        ];
+        // The user's own folders, Blocked left out: what the fallback searches, in turn.
+        let own: Vec<&str> = own_folders(&folders, &Hierarchy::default())
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(own, ["Work", "Travel"]);
+        // The unread outside the inbox each search found: thread a is in both labels, so in
+        // both folders (by their own UIDs); b only in Work; UID 9 in Travel is not indexed.
+        let found = [
+            ("Work", HashSet::from([1, 2])),
+            ("Travel", HashSet::from([5, 9])),
+        ];
+        let thread = |folder: &str, uid: u32| match (folder, uid) {
+            ("Work", 1) | ("Travel", 5) => Some("a".to_string()),
+            ("Work", 2) => Some("b".to_string()),
+            _ => None,
+        };
+        assert_eq!(threads_across(&found, thread), 3);
+        assert_eq!(threads_across(&[], thread), 0);
+    }
+
+    #[test]
+    fn gmails_servers_search_the_unread_elsewhere_in_gmails_own_words() {
+        assert_eq!(
+            gmail_search(&crate::gmail::elsewhere_query(["Blocked"])).unwrap(),
+            "X-GM-RAW \"is:unread has:userlabels -in:inbox -in:sent -in:drafts -label:blocked\""
+        );
+    }
+
+    #[test]
+    fn what_vanished_leaves_the_index_and_is_in_the_feed() {
+        use ::imap::types::UnsolicitedResponse as U;
+        let entry = |thread: &str| Entry {
+            message_id: format!("<{thread}@x>"),
+            thread: thread.into(),
+            from: Person::default(),
+            to: Vec::new(),
+            cc: Vec::new(),
+            subject: String::new(),
+            timestamp_ms: 0,
+            snippet: String::new(),
+            seen: true,
+            flagged: false,
+            dmarc_domain: None,
+            authenticity: Default::default(),
+            has_attachments: None,
+            labels: None,
+            preview_due: None,
+        };
+        let mut known = Indexed::default();
+        for (uid, thread) in [(3, "a"), (7, "b"), (12, "c"), (40, "d")] {
+            known.messages.insert(uid, entry(thread));
+        }
+        let said = vec![
+            U::Exists(9),
+            U::Vanished {
+                earlier: true,
+                uids: vec![5..=8, 12..=12, 100..=u32::MAX],
+            },
+        ];
+        let gone = vanished(said.into_iter());
+        let mut touched = Vec::new();
+        drop_vanished(&mut known, &gone, &mut touched);
+        assert_eq!(known.messages.keys().copied().collect::<Vec<_>>(), [3, 40]);
+        let mut threads: Vec<String> = touched.into_iter().map(|(t, _)| t).collect();
+        threads.sort();
+        assert_eq!(threads, ["b", "c"]);
+    }
+
+    #[test]
+    fn an_important_folder_elsewhere_is_a_label() {
+        use imap_proto::NameAttribute as A;
+        let important = [A::Extension("\\Important".into())];
+        assert_eq!(role_of("Important", &important, false), Some(Role::Label));
+    }
+
+    #[test]
+    fn gmails_virtual_folders_are_not_labels() {
+        use imap_proto::NameAttribute as A;
+        let important = [A::NoInferiors, A::Extension("\\Important".into())];
+        for (name, attributes) in [
+            ("[Gmail]/Starred", &[A::Flagged][..]),
+            ("[Gmail]/Important", &important[..]),
+            ("[Gmail]", &[A::NoSelect][..]),
+        ] {
+            assert_eq!(role_of(name, attributes, true), None, "{name}");
+        }
+        assert_eq!(
+            role_of("[Gmail]/Sent Mail", &[A::Sent], true),
+            Some(Role::Sent)
+        );
+        assert_eq!(role_of("[Gmail]/Spam", &[A::Junk], true), Some(Role::Junk));
+        assert_eq!(role_of("INBOX", &[], true), Some(Role::Inbox));
+        assert_eq!(role_of("Receipts", &[], true), Some(Role::Label));
+        // All Mail is where Done, All Mail and search read on Gmail; elsewhere it is not
+        // a folder of its own.
+        assert_eq!(
+            role_of("[Gmail]/All Mail", &[A::All], true),
+            Some(Role::All)
+        );
+        assert_eq!(role_of("All Mail", &[A::All], false), None);
+        // An "Archive" folder on Gmail is a label: Done is what is in no other mailbox.
+        assert_eq!(role_of("Archive", &[], true), Some(Role::Label));
+        assert_eq!(role_of("Archive", &[], false), Some(Role::Archive));
+    }
+
+    #[test]
+    fn folder_names_go_to_and_from_modified_utf7() {
+        for name in [
+            "INBOX",
+            "Archive/2026",
+            "Rechnungen & Belege",
+            "Входящие",
+            "日本語",
+            "a&b",
+        ] {
+            let wire = encode_utf7(name);
+            assert!(wire.is_ascii(), "{wire}");
+            assert_eq!(decode_utf7(&wire), name);
+        }
+        assert_eq!(encode_utf7("&"), "&-");
+        assert_eq!(decode_utf7("&ZeVnLIqe-"), "日本語");
+        // Not valid: kept as it is rather than lost.
+        assert_eq!(decode_utf7("odd&"), "odd&");
+    }
+
+    #[test]
+    fn ids_handed_back_are_parsed_strictly() {
+        let key = message_key("INBOX", 7, 42);
+        assert_eq!(parse_key(&key).unwrap(), ("INBOX".to_string(), 7, 42));
+        for bad in [
+            "",
+            "zz.1.2",
+            "494e424f58.1",
+            "494e424f58.x.2",
+            "494e424f580a.1.2",
+            "494e424f58.1.2.3",
+        ] {
+            assert!(parse_key(bad).is_err(), "{bad}");
+        }
+        let label = label_id("Work/Clients");
+        assert_eq!(folder_of_label(&label).unwrap(), "Work/Clients");
+        assert!(folder_of_label("f0a0d").is_err());
+        assert!(folder_of_label("INBOX").is_err());
+        assert!(is_thread_id(&thread_id("<a@b.co>")));
+        assert!(!is_thread_id("../../etc"));
+    }
+
+    /// The criteria for what was typed (`imap_criteria`).
+    fn search_criteria_on(text: &str, today: chrono::NaiveDate) -> Result<Option<String>> {
+        imap_criteria(&Query::parse(text)?, today)
+    }
+
+    fn search_criteria(text: &str) -> Result<Option<String>> {
+        search_criteria_on(text, crate::query::today())
+    }
+
+    /// X-GM-RAW for what was typed.
+    fn gmail_typed(text: &str) -> Result<String> {
+        let query = Query::parse(text)?;
+        gmail_search(&query.gmail(crate::query::today(), crate::query::midnight))
+    }
+
+    #[test]
+    fn search_words_cannot_carry_a_command() {
+        assert_eq!(
+            search_criteria("from:ana invoice \"due\"")
+                .unwrap()
+                .unwrap(),
+            "FROM \"ana\" TEXT \"invoice\" TEXT \"due\""
+        );
+        assert_eq!(search_criteria("is:unread").unwrap().unwrap(), "UNSEEN");
+        // Gmail's search words, as IMAP has them.
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        assert_eq!(
+            search_criteria_on("bcc:ana cc:ben", today)
+                .unwrap()
+                .unwrap(),
+            "BCC \"ana\" CC \"ben\""
+        );
+        assert_eq!(
+            search_criteria_on("has:attachment", today)
+                .unwrap()
+                .unwrap(),
+            "HEADER Content-Type \"multipart/mixed\""
+        );
+        assert_eq!(
+            search_criteria_on("newer_than:7d", today).unwrap().unwrap(),
+            "SINCE 20-Nov-2026"
+        );
+        assert_eq!(
+            search_criteria_on("older_than:2w newer_than:1y", today)
+                .unwrap()
+                .unwrap(),
+            "BEFORE 13-Nov-2026 SINCE 27-Nov-2025"
+        );
+        assert_eq!(
+            search_criteria_on("newer_than:3m", today).unwrap().unwrap(),
+            "SINCE 27-Aug-2026"
+        );
+        // Not a date: searched as the words typed.
+        assert_eq!(
+            search_criteria_on("newer_than:soon", today)
+                .unwrap()
+                .unwrap(),
+            "TEXT \"newer_than:soon\""
+        );
+        // Line breaks only ever separate words: none reaches the command.
+        let typed = search_criteria("x\r\nA1 DELETE INBOX").unwrap().unwrap();
+        assert!(!typed.contains(['\r', '\n']));
+        assert_eq!(
+            typed,
+            "TEXT \"x\" TEXT \"A1\" TEXT \"DELETE\" TEXT \"INBOX\""
+        );
+        assert!(quote("a\r\nb").is_err());
+        assert_eq!(quote("a\"b\\c").unwrap(), "\"a\\\"b\\\\c\"");
+        assert!(search_criteria("   ").is_err());
+    }
+
+    #[test]
+    fn gmail_is_searched_as_typed() {
+        assert_eq!(
+            gmail_typed("label:work  category:promotions \"big sale\"").unwrap(),
+            "X-GM-RAW \"label:work category:promotions \\\"big sale\\\"\""
+        );
+        let typed = gmail_typed("x\r\nA1 DELETE INBOX").unwrap();
+        assert!(!typed.contains(['\r', '\n']));
+        assert!(gmail_typed(" \n ").is_err());
+    }
+
+    #[test]
+    fn with_is_from_to_or_cc_on_imap() {
+        assert_eq!(
+            search_criteria("with:ana@example.com").unwrap().as_deref(),
+            Some("OR OR FROM \"ana@example.com\" TO \"ana@example.com\" CC \"ana@example.com\"")
+        );
+    }
+
+    #[test]
+    fn with_joins_the_other_words_on_imap() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        assert_eq!(
+            search_criteria_on(
+                "invoice With:ana@example.com is:unread newer_than:7d",
+                today
+            )
+            .unwrap()
+            .as_deref(),
+            Some(
+                "TEXT \"invoice\" \
+                 OR OR FROM \"ana@example.com\" TO \"ana@example.com\" CC \"ana@example.com\" \
+                 UNSEEN SINCE 20-Nov-2026"
+            )
+        );
+    }
+
+    #[test]
+    fn with_refuses_what_is_not_an_address_on_imap() {
+        for hostile in [
+            "with:ana",
+            "with:ana@example.com\")",
+            "with:\"ana@example.com\\\" OR ALL\"",
+            "with:a\"@example.com",
+        ] {
+            assert!(search_criteria(hostile).is_err(), "{hostile:?}");
+        }
+    }
+
+    #[test]
+    fn with_cannot_carry_a_command_on_imap() {
+        let typed = search_criteria("with:ana@example.com\r\nA1 DELETE INBOX")
+            .unwrap()
+            .unwrap();
+        assert!(
+            typed.ends_with("CC \"ana@example.com\" TEXT \"A1\" TEXT \"DELETE\" TEXT \"INBOX\"")
+        );
+    }
+
+    #[test]
+    fn gmail_over_imap_turns_with_into_gmail_words() {
+        assert_eq!(
+            gmail_typed("with:ana@example.com label:work").unwrap(),
+            "X-GM-RAW \"{from:ana@example.com to:ana@example.com cc:ana@example.com} label:work\""
+        );
+        assert!(gmail_typed("with:a}OR{@example.com").is_err());
+    }
+
+    #[test]
+    fn gmail_only_words_are_left_out() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 28).unwrap();
+        let criteria = |q| search_criteria_on(q, today).unwrap();
+        assert_eq!(
+            criteria("label:work from:ana").as_deref(),
+            Some("FROM \"ana\"")
+        );
+        assert_eq!(
+            criteria("in:inbox Category:Promotions sale").as_deref(),
+            Some("TEXT \"sale\"")
+        );
+        assert_eq!(
+            criteria("is:important is:unread").as_deref(),
+            Some("UNSEEN")
+        );
+        assert_eq!(
+            criteria("has:userlabels has:attachment").as_deref(),
+            Some("HEADER Content-Type \"multipart/mixed\"")
+        );
+        // Nothing IMAP can search for: no criteria at all, rather than every message.
+        assert_eq!(criteria("category:promotions"), None);
+        // A folder named: everything in it (`search_places`).
+        assert_eq!(criteria("label:a larger:5M").as_deref(), Some("ALL"));
+        // Other words with a colon are still words.
+        assert_eq!(criteria("re:").as_deref(), Some("TEXT \"re:\""));
+        assert_eq!(
+            criteria("https://example.com").as_deref(),
+            Some("TEXT \"https://example.com\"")
+        );
+    }
+
+    #[test]
+    fn uid_sets_are_ranges() {
+        assert_eq!(uid_set(&[5, 1, 2, 3, 9, 10]), "1:3,5,9:10");
+        assert_eq!(uid_set(&[]), "");
+    }
+
+    #[test]
+    fn folders_without_special_use_are_known_by_name() {
+        assert_eq!(role_by_name("Sent Items", Some("/")), Role::Sent);
+        assert_eq!(role_by_name("INBOX.Trash", Some(".")), Role::Trash);
+        assert_eq!(role_by_name("INBOX/Sent", Some("/")), Role::Sent);
+        assert_eq!(role_by_name("Deleted Messages", Some("/")), Role::Trash);
+        assert_eq!(role_by_name("Spam", None), Role::Junk);
+        assert_eq!(role_by_name("Clients", Some("/")), Role::Label);
+        // Infomaniak's archive.
+        assert_eq!(role_by_name("Archived", Some("/")), Role::Archive);
+    }
+
+    #[test]
+    fn a_folder_inside_the_users_own_is_theirs_whatever_its_name() {
+        // An account moved from Outlook: its folders under "My Folders", one "Archive".
+        assert_eq!(role_by_name("My Folders/Archive", Some("/")), Role::Label);
+        assert_eq!(role_by_name("My Folders.Archive", Some(".")), Role::Label);
+        assert_eq!(role_by_name("Work/Projects/Sent", Some("/")), Role::Label);
+        assert_eq!(role_by_name("INBOX.Clients.Trash", Some(".")), Role::Label);
+        // A "." in a name is not a level where the separator is "/".
+        assert_eq!(role_by_name("Mr. Archive", Some("/")), Role::Label);
+    }
+
+    #[test]
+    fn a_folder_the_server_flags_wins_over_one_named_like_it() {
+        let found = |name: &str, role, flagged| (folder(name, role), flagged);
+        let picked = one_per_role(vec![
+            found("Archive", Role::Archive, false),
+            found("Archived", Role::Archive, true),
+            found("Sent", Role::Sent, false),
+            found("Sent Items", Role::Sent, false),
+        ]);
+        let roles: Vec<(&str, Role)> = picked.iter().map(|f| (f.name.as_str(), f.role)).collect();
+        assert_eq!(
+            roles,
+            [
+                ("Archive", Role::Label),
+                ("Archived", Role::Archive),
+                ("Sent", Role::Sent),
+                ("Sent Items", Role::Label),
+            ]
+        );
+    }
+
+    fn folder(name: &str, role: Role) -> Folder {
+        Folder {
+            name: name.into(),
+            role,
+        }
+    }
+
+    fn names(folders: &[Folder]) -> Vec<&str> {
+        folders.iter().map(|f| f.name.as_str()).collect()
+    }
+
+    #[test]
+    fn on_a_one_folder_server_a_label_is_a_move() {
+        let inbox = folder("INBOX", Role::Inbox);
+        let sent = folder("Sent", Role::Sent);
+        let clients = folder("Clients", Role::Label);
+        let travel = folder("Travel", Role::Label);
+
+        // Into a label: out of the inbox (and the other label), never out of Sent.
+        let current = [inbox.clone(), sent.clone(), travel.clone()];
+        let (add, remove) =
+            one_folder_change(vec![clients.clone()], vec![], &current, Some(&inbox));
+        assert_eq!(names(&add), ["Clients"]);
+        assert_eq!(names(&remove), ["INBOX", "Travel"]);
+
+        // Two labels at once: the first is where it goes.
+        let (add, remove) = one_folder_change(
+            vec![clients.clone(), travel.clone()],
+            vec![],
+            std::slice::from_ref(&inbox),
+            Some(&inbox),
+        );
+        assert_eq!(names(&add), ["Clients"]);
+        assert_eq!(names(&remove), ["INBOX"]);
+
+        // Out of its label: back into the inbox, not into an Archive made for it.
+        let (add, remove) = one_folder_change(
+            vec![],
+            vec![clients.clone()],
+            std::slice::from_ref(&clients),
+            Some(&inbox),
+        );
+        assert_eq!(names(&add), ["INBOX"]);
+        assert_eq!(names(&remove), ["Clients"]);
+
+        // Already a move (Move to Inbox): as asked.
+        let (add, remove) = one_folder_change(
+            vec![inbox.clone()],
+            vec![clients.clone()],
+            std::slice::from_ref(&clients),
+            Some(&inbox),
+        );
+        assert_eq!(names(&add), ["INBOX"]);
+        assert_eq!(names(&remove), ["Clients"]);
+
+        // Flags only (no folders): nothing to move.
+        let (add, remove) =
+            one_folder_change(vec![], vec![], std::slice::from_ref(&inbox), Some(&inbox));
+        assert!(add.is_empty() && remove.is_empty());
+    }
+
+    #[test]
+    fn zohos_own_templates_and_snoozed_are_not_labels() {
+        assert!(zoho_own_folder("Templates"));
+        assert!(zoho_own_folder("snoozed"));
+        assert!(!zoho_own_folder("Newsletter"));
+        assert!(!zoho_own_folder("Clients/Templates"));
+    }
+
+    #[test]
+    fn a_server_seen_to_move_copies_is_remembered_over_a_new_index_format() {
+        let saved = State {
+            format: INDEX_FORMAT.wrapping_sub(1),
+            one_folder: true,
+            ..State::default()
+        };
+        assert!(State::taken_up(saved).one_folder);
+        let old: State =
+            serde_json::from_str(r#"{"folders":{},"seq":3,"log":[],"origins":{}}"#).unwrap();
+        assert!(
+            !old.one_folder,
+            "indexes kept before it was known load as before"
+        );
+    }
+
+    #[test]
+    fn a_folder_where_nothing_moved_is_skipped_only_with_condstore() {
+        let known = Indexed {
+            uid_next: 50,
+            exists: Some(20),
+            mod_seq: Some(900),
+            ..Default::default()
+        };
+        let now = Seen {
+            next: 50,
+            exists: 20,
+            mod_seq: Some(900),
+        };
+        assert!(unchanged(&known, now));
+        // A flag changed, a message came, one went.
+        for moved in [
+            Seen {
+                mod_seq: Some(901),
+                ..now
+            },
+            Seen { next: 51, ..now },
+            Seen { exists: 19, ..now },
+        ] {
+            assert!(!unchanged(&known, moved), "{moved:?}");
+        }
+        // Without CONDSTORE (or before the first look with it) a flag change shows nowhere.
+        let plain = Seen {
+            mod_seq: None,
+            ..now
+        };
+        let unknown = Indexed {
+            mod_seq: None,
+            ..known.clone()
+        };
+        assert!(!unchanged(&known, plain));
+        assert!(!unchanged(&unknown, plain));
+        assert!(!unchanged(&unknown, now));
+    }
+
+    #[test]
+    fn the_count_says_when_messages_may_have_gone() {
+        // 20, then 2 came: 22 means none went, 21 that one did.
+        assert!(!may_have_gone(Some(20), 2, 22));
+        assert!(may_have_gone(Some(20), 2, 21));
+        assert!(may_have_gone(Some(20), 0, 19));
+        // More than counted (one came after the count): nothing to look for.
+        assert!(!may_have_gone(Some(20), 0, 21));
+        // Not known (an index saved before counts were): look.
+        assert!(may_have_gone(None, 0, 20));
+        // No overflow at the top.
+        assert!(may_have_gone(Some(u32::MAX), 1, u32::MAX));
+    }
+
+    #[test]
+    fn a_first_page_waits_for_the_folders_shown_sent_and_drafts_only() {
+        let f = |name: &str, role: Role| Folder {
+            name: name.into(),
+            role,
+        };
+        let all = [
+            f("INBOX", Role::Inbox),
+            f("Sent", Role::Sent),
+            f("Drafts", Role::Drafts),
+            f("Archive", Role::Archive),
+            f("Work", Role::Label),
+            f("[Airmail]/Later", Role::Label),
+        ];
+        let names =
+            |folders: Vec<Folder>| -> Vec<String> { folders.into_iter().map(|f| f.name).collect() };
+        assert_eq!(
+            names(first_folders(&all[..1], &all)),
+            ["INBOX", "Sent", "Drafts"]
+        );
+        // A label shown: it, then Sent and Drafts.
+        assert_eq!(
+            names(first_folders(&all[4..5], &all)),
+            ["Work", "Sent", "Drafts"]
+        );
+        // Sent shown: not twice.
+        assert_eq!(names(first_folders(&all[1..2], &all)), ["Sent", "Drafts"]);
+    }
+
+    #[test]
+    fn a_folder_is_due_a_look_after_slow_sync_or_never_looked_at() {
+        let now = 1_800_000_000;
+        assert!(looked_long_ago(None, now));
+        assert!(!looked_long_ago(Some(now - 10), now));
+        assert!(looked_long_ago(Some(now - SLOW_SYNC.as_secs()), now));
+        // A clock set back since: looked at again rather than never.
+        assert!(looked_long_ago(Some(now + 60), now));
+    }
+
+    #[test]
+    fn a_look_for_changes_leaves_the_inbox_alone_while_idle_has_heard_nothing() {
+        let look = |role, listening, quiet| Look {
+            role,
+            indexed: true,
+            due: false,
+            everything: false,
+            listening,
+            quiet,
+        };
+        // Without IDLE: the inbox, Sent and Drafts every time, the rest when due.
+        assert!(look(Role::Inbox, false, false).wanted());
+        assert!(look(Role::Sent, false, false).wanted());
+        assert!(look(Role::Drafts, false, false).wanted());
+        assert!(!look(Role::Archive, false, false).wanted());
+        // Listening, nothing heard: none of them.
+        assert!(!look(Role::Inbox, true, true).wanted());
+        assert!(!look(Role::Sent, true, true).wanted());
+        assert!(!look(Role::Drafts, true, true).wanted());
+        // Listening, a change heard: the inbox.
+        assert!(look(Role::Inbox, true, false).wanted());
+        assert!(!look(Role::Sent, true, false).wanted());
+        // Due, or a reload: all, listening or not.
+        for role in [Role::Inbox, Role::Sent, Role::Archive] {
+            assert!(
+                Look {
+                    due: true,
+                    ..look(role, true, true)
+                }
+                .wanted()
+            );
+            assert!(
+                Look {
+                    everything: true,
+                    ..look(role, true, true)
+                }
+                .wanted()
+            );
+        }
+        // Never indexed: the inbox, Sent and Drafts at once, the rest by the fill.
+        for role in [Role::Inbox, Role::Sent, Role::Drafts] {
+            assert!(
+                Look {
+                    indexed: false,
+                    ..look(role, true, true)
+                }
+                .wanted()
+            );
+        }
+        assert!(
+            !Look {
+                indexed: false,
+                ..look(Role::Archive, true, true)
+            }
+            .wanted()
+        );
+    }
+
+    #[test]
+    fn idle_tells_what_it_heard_only_while_it_listens() {
+        let watch = Watch::default();
+        assert_eq!(watch.heard(), None);
+        watch.listening(true);
+        assert_eq!(watch.heard(), Some(0));
+        watch.announce();
+        assert_eq!(watch.heard(), Some(1));
+        watch.listening(false);
+        assert_eq!(watch.heard(), None, "a lost connection hears nothing");
+        watch.listening(true);
+        watch.give_up();
+        assert_eq!(watch.heard(), None);
+    }
+
+    #[test]
+    fn a_folders_last_look_is_kept_across_launches() {
+        let known = Indexed {
+            synced: Some(1_800_000_000),
+            ..Default::default()
+        };
+        let kept: Indexed = serde_json::from_str(&serde_json::to_string(&known).unwrap()).unwrap();
+        assert_eq!(kept.synced, Some(1_800_000_000));
+    }
+
+    #[test]
+    fn an_index_saved_before_condstore_still_loads() {
+        let old = r#"{"uid_validity":7,"uid_next":12,"oldest":1,"complete":true,"messages":{}}"#;
+        let known: Indexed = serde_json::from_str(old).unwrap();
+        assert_eq!((known.uid_validity, known.uid_next), (7, 12));
+        assert_eq!((known.mod_seq, known.exists), (None, None));
+        assert_eq!(known.synced, None);
+    }
+
+    #[test]
+    fn idle_wakes_for_changes_to_the_mailbox_only() {
+        use ::imap::types::UnsolicitedResponse as U;
+        assert!(announces_change(&U::Exists(3)));
+        assert!(announces_change(&U::Expunge(2)));
+        assert!(announces_change(&U::Vanished {
+            earlier: false,
+            uids: vec![4..=6, 9..=9],
+        }));
+        assert!(!announces_change(&U::Recent(1)));
+        // Dovecot's "* OK Still here" while idling.
+        assert!(!announces_change(&U::Ok {
+            code: None,
+            information: Some("Still here".into()),
+        }));
+    }
+
+    #[test]
+    fn retries_wait_longer_each_time_up_to_a_limit() {
+        let mut wait = RETRY_FIRST;
+        let mut waits = Vec::new();
+        for _ in 0..10 {
+            waits.push(wait.as_secs());
+            wait = next_retry(wait);
+        }
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300, 300]);
+        assert!(IDLE_RENEW < Duration::from_secs(25 * 60));
+    }
+
+    #[test]
+    fn a_change_wakes_a_wait_once_and_a_stop_ends_it() {
+        let client = offline_client();
+        let watch = client.watch.clone();
+        // Not signed in yet, or no IDLE: returns at once.
+        assert!(!client.wait_for_change(Duration::from_secs(5)));
+        {
+            let mut state = watch.state.lock().unwrap();
+            state.can_idle = Some(true);
+            // As if the thread were running (none is started in a unit test).
+            state.started = true;
+        }
+        let announcer = watch.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            announcer.announce();
+        });
+        let began = Instant::now();
+        assert!(client.wait_for_change(Duration::from_secs(10)));
+        assert!(began.elapsed() < Duration::from_secs(5));
+        thread.join().unwrap();
+        // Seen: the next wait times out.
+        assert!(!client.wait_for_change(Duration::from_millis(50)));
+        // Gone: the wait (and the thread's pauses) end.
+        drop(client);
+        assert!(watch.stopped());
+        assert!(!watch.pause(Duration::from_secs(10)));
+    }
+
+    fn offline_client() -> Client {
+        let servers = Servers {
+            username: "me".into(),
+            imap: crate::servers::Server::new("localhost", 1, Security::Tls),
+            smtp: crate::servers::Server::new("localhost", 1, Security::Tls),
+        };
+        Client::new(
+            String::new(),
+            String::new(),
+            servers,
+            Credential::Password(String::new()),
+        )
+    }
+
+    fn entry(id: &str, thread: &str, at: i64, seen: bool) -> Entry {
+        Entry {
+            message_id: id.into(),
+            thread: thread.into(),
+            from: Person {
+                name: "Ana".into(),
+                address: "ana@example.com".into(),
+            },
+            to: vec![],
+            cc: vec![],
+            subject: "Trip".into(),
+            timestamp_ms: at,
+            snippet: format!("snippet {id}"),
+            seen,
+            flagged: false,
+            dmarc_domain: None,
+            authenticity: Default::default(),
+            has_attachments: Some(false),
+            labels: None,
+            preview_due: None,
+        }
+    }
+
+    #[test]
+    fn the_horizon_is_the_newest_edge_of_the_folders_not_indexed_whole() {
+        assert_eq!(horizon(&[]), None);
+        assert_eq!(horizon(&[(true, Some(5)), (true, None)]), None);
+        // An archive indexed back to 2022 waits for Sent, indexed back to last month.
+        assert_eq!(
+            horizon(&[(false, Some(2022)), (false, Some(2026))]),
+            Some(2026)
+        );
+        // A whole folder holds nothing back, however recent its oldest message.
+        assert_eq!(
+            horizon(&[(false, Some(2022)), (true, Some(2026))]),
+            Some(2022)
+        );
+        // One with nothing indexed yet holds every row back.
+        assert_eq!(
+            horizon(&[(false, Some(2022)), (false, None)]),
+            Some(i64::MAX)
+        );
+    }
+
+    #[test]
+    fn a_list_never_goes_past_a_folder_not_indexed_that_far() {
+        let folder = Folder {
+            name: "Old".into(),
+            role: Role::Label,
+        };
+        let rows = || -> Vec<Summary> {
+            (1..=10)
+                .map(|at| {
+                    let e = entry(&format!("<m{at}@x>"), &format!("t{at:02}"), at * 100, true);
+                    summary(&e.thread, &[(&folder, &e)], false)
+                })
+                .collect()
+        };
+        let cases: [&[(bool, Option<i64>)]; 5] = [
+            &[(false, Some(450)), (false, Some(100))],
+            &[(false, Some(100)), (false, Some(450))],
+            &[(true, Some(900)), (false, Some(300))],
+            &[(false, None), (false, Some(100))],
+            &[(true, Some(900)), (true, Some(1000))],
+        ];
+        for edges in cases {
+            let kept = settled(rows(), edges);
+            for (whole, edge) in edges.iter() {
+                if !whole {
+                    let edge = edge.unwrap_or(i64::MAX);
+                    assert!(kept.iter().all(|r| r.timestamp_ms >= edge), "{edges:?}");
+                }
+            }
+            // Only those: every row at or after the horizon stays.
+            let expected = rows()
+                .iter()
+                .filter(|r| horizon(edges).is_none_or(|h| r.timestamp_ms >= h))
+                .count();
+            assert_eq!(kept.len(), expected, "{edges:?}");
+        }
+        assert_eq!(settled(rows(), &[(false, Some(450))]).len(), 6);
+        assert_eq!(settled(rows(), &[(true, Some(450))]).len(), 10);
+    }
+
+    #[test]
+    fn a_row_at_the_horizons_time_stays_and_the_folders_behind_the_page_extend() {
+        let folder = Folder {
+            name: "Old".into(),
+            role: Role::Label,
+        };
+        let row = |at: i64, thread: &str| {
+            let e = entry(&format!("<{thread}@x>"), thread, at, true);
+            summary(&e.thread, &[(&folder, &e)], false)
+        };
+        // Same time, either thread id: kept (one found later at that time is fed).
+        let kept = settled(
+            vec![row(500, "ffff"), row(500, "0000")],
+            &[(false, Some(500))],
+        );
+        assert_eq!(kept.len(), 2);
+        // Every folder not back to the page's last row extends in the same pass.
+        let edges = [
+            (false, Some(900)),
+            (true, Some(950)),
+            (false, Some(400)),
+            (false, None),
+            (false, Some(700)),
+        ];
+        assert_eq!(to_extend(&edges, Some(600)), [0, 3, 4]);
+        assert_eq!(to_extend(&edges, Some(700)), [0, 3]);
+        // Fewer rows than the page needs: every folder not whole.
+        assert_eq!(to_extend(&edges, None), [0, 2, 3, 4]);
+        assert!(to_extend(&[(true, Some(1)), (true, None)], None).is_empty());
+    }
+
+    #[test]
+    fn a_found_copy_of_a_message_indexed_is_no_new_message_of_its_thread() {
+        let indexed = [entry("<a@x>", "t1", 1, true), entry("<b@x>", "t2", 2, true)];
+        let found = vec![
+            // Another copy of a message indexed (All Mail beside the inbox).
+            (10, entry("<a@x>", "t1", 1, true)),
+            // A reply to a thread indexed.
+            (11, entry("<c@x>", "t2", 3, true)),
+            // A thread not indexed at all.
+            (12, entry("<d@x>", "t3", 4, true)),
+        ];
+        let joined = joined(&found, indexed.iter());
+        assert_eq!(joined, HashSet::from(["t2".to_string()]));
+    }
+
+    #[test]
+    fn an_old_threads_replies_are_searched_once_while_the_index_stays() {
+        use crate::quota::Priority;
+        assert!(searches_replies(false, Priority::Foreground));
+        assert!(searches_replies(false, Priority::Interactive));
+        // Gmail's All Mail has them; the fill indexes Sent as it lists.
+        assert!(!searches_replies(true, Priority::Foreground));
+        assert!(!searches_replies(false, Priority::Background));
+
+        let mut searched = RepliesSearched::default();
+        assert!(searched.first("t", "Sent", 7, 500));
+        assert!(!searched.first("t", "Sent", 7, 500));
+        assert!(searched.first("t", "Drafts", 7, 500));
+        // Indexed further back, or numbered anew: searched again.
+        assert!(searched.first("t", "Sent", 7, 400));
+        assert!(searched.first("t", "Sent", 8, 400));
+        // Its replies taken out (`cap_below`): searched again.
+        searched.forget(&HashSet::from(["t".to_string()]));
+        assert!(searched.first("t", "Sent", 7, 500));
+        assert!(!searched.first("t", "Sent", 7, 500));
+        // Cut short by the connection: made again, in that folder only.
+        assert!(searched.first("t", "Drafts", 7, 500));
+        searched.forget_in("t", "Sent");
+        assert!(searched.first("t", "Sent", 7, 500));
+        assert!(!searched.first("t", "Drafts", 7, 500));
+
+        let mut known = Indexed {
+            oldest: 500,
+            ..Default::default()
+        };
+        known
+            .messages
+            .insert(500, entry("<a@x>", "new", 2_000, true));
+        assert!(known.behind(1_000));
+        assert!(!known.behind(2_000));
+        known.complete = true;
+        assert!(!known.behind(1_000));
+    }
+
+    #[test]
+    fn replies_found_below_the_index_are_looked_at_and_not_its_edge() {
+        let mut known = Indexed {
+            oldest: 500,
+            ..Default::default()
+        };
+        known.messages.insert(500, entry("<a@x>", "t", 2_000, true));
+        known.messages.insert(501, entry("<b@x>", "t", 3_000, true));
+        assert_eq!(known.looked_at(), "500:*");
+        assert_eq!(known.edge_ms(), Some(2_000));
+        // An old reply found when its thread was opened.
+        known.messages.insert(12, entry("<r@x>", "t", 1_000, true));
+        known.messages.insert(13, entry("<s@x>", "t", 1_100, true));
+        assert_eq!(known.looked_at(), "12:13,500:*");
+        assert_eq!(known.edge_ms(), Some(2_000));
+        // At most so many are kept below.
+        known.messages.insert(20, entry("<u@x>", "u", 1_200, true));
+        assert_eq!(known.cap_below(2, "u"), HashSet::from(["t".to_string()]));
+        assert_eq!(known.looked_at(), "13,20,500:*");
+        assert!(known.cap_below(2, "u").is_empty());
+        assert!(!known.whole());
+        known.oldest = 1;
+        assert!(known.whole());
+    }
+
+    #[test]
+    fn the_thread_just_searched_keeps_its_replies_and_others_go_oldest_first() {
+        let mut known = Indexed {
+            oldest: 1_000,
+            ..Default::default()
+        };
+        // Replies of threads opened before (2023, 2024), then of a 2019 one, lower UIDs.
+        for uid in [600, 601] {
+            known
+                .messages
+                .insert(uid, entry(&format!("<a{uid}@x>"), "a", 3, true));
+        }
+        for uid in [700, 701] {
+            known
+                .messages
+                .insert(uid, entry(&format!("<b{uid}@x>"), "b", 4, true));
+        }
+        for uid in [5, 6, 7] {
+            known
+                .messages
+                .insert(uid, entry(&format!("<n{uid}@x>"), "now", 1, true));
+        }
+        known.messages.insert(1_000, entry("<e@x>", "e", 9, true));
+        let dropped = known.cap_below(4, "now");
+        // The others' oldest went (all of a's, one of b's); the thread just searched kept
+        // every reply.
+        assert_eq!(dropped, HashSet::from(["a".to_string(), "b".to_string()]));
+        let kept: Vec<u32> = known.messages.keys().copied().collect();
+        assert_eq!(kept, [5, 6, 7, 701, 1_000]);
+        // Too many of its own: its oldest go too, and it is not to be searched again.
+        let dropped = known.cap_below(2, "now");
+        assert!(dropped.contains("b") && !dropped.contains("now"));
+        let kept: Vec<u32> = known.messages.keys().copied().collect();
+        assert_eq!(kept, [6, 7, 1_000]);
+    }
+
+    #[test]
+    fn a_pass_that_only_finds_a_folder_whole_moves_the_list_on() {
+        let before = [(false, Some(500)), (true, None)];
+        assert!(progressed(true, &before, &before));
+        // Extended to no more messages: nothing indexed, but whole now.
+        assert!(progressed(
+            false,
+            &before,
+            &[(true, Some(500)), (true, None)]
+        ));
+        assert!(progressed(
+            false,
+            &before,
+            &[(false, Some(400)), (true, None)]
+        ));
+        // Nothing moved: the list is all there is.
+        assert!(!progressed(false, &before, &before));
+    }
+
+    #[test]
+    fn a_feed_kept_before_filed_mail_reads_as_it_was() {
+        let saved = r#"[[1,"t1",false],[2,"t2",true],[3,"t3","elsewhere"],[4,"t4","later"]]"#;
+        let log: VecDeque<(u64, String, Arrival)> = serde_json::from_str(saved).unwrap();
+        let kinds: Vec<Arrival> = log.iter().map(|(_, _, a)| *a).collect();
+        // An unknown word from a newer version is no arrival, not a broken index.
+        assert_eq!(
+            kinds,
+            [Arrival::No, Arrival::Inbox, Arrival::Elsewhere, Arrival::No]
+        );
+        // Kept as before: older versions still read the inbox's.
+        let kept = serde_json::to_string(&log).unwrap();
+        assert_eq!(
+            kept,
+            r#"[[1,"t1",false],[2,"t2",true],[3,"t3","elsewhere"],[4,"t4",false]]"#
+        );
+    }
+
+    #[test]
+    fn only_the_users_own_folders_file_mail_and_gmails_inbox_is_the_inboxs() {
+        let client = offline_client();
+        let folder = |name: &str, role| Folder {
+            name: name.into(),
+            role,
+        };
+        assert!(client.files_mail(&folder("Receipts", Role::Label)));
+        assert!(!client.files_mail(&folder("Blocked", Role::Label)));
+        for role in [
+            Role::Inbox,
+            Role::Junk,
+            Role::Trash,
+            Role::Sent,
+            Role::Archive,
+        ] {
+            assert!(!client.files_mail(&folder("X", role)));
+        }
+        let mut labelled = entry("<a@x>", "t1", 1, false);
+        labelled.labels = Some(vec!["Work".into()]);
+        assert!(!in_gmail_inbox(&labelled));
+        labelled.labels = Some(vec!["INBOX".into(), "Work".into()]);
+        assert!(in_gmail_inbox(&labelled));
+    }
+
+    #[test]
+    fn an_index_kept_before_its_format_is_indexed_afresh_and_its_feed_expires() {
+        // Kept by a version that read `dmarc_domain` from whatever header came first, which
+        // a sender can write: it must not stand for a pass.
+        let mut forged = entry("<a@x>", "t1", 1, true);
+        forged.dmarc_domain = Some("paypal.com".into());
+        let mut old = State::default();
+        old.folders.insert(
+            "INBOX".into(),
+            Indexed {
+                messages: BTreeMap::from([(1, forged)]),
+                ..Default::default()
+            },
+        );
+        old.note("t1", Arrival::No);
+        old.origins.insert("t2".into(), vec!["INBOX".into()]);
+        let mut kept = serde_json::to_value(&old).unwrap();
+        kept.as_object_mut().unwrap().remove("format");
+        let store = Arc::new(crate::store::Store::temp());
+        store.save(INDEX, &kept).unwrap();
+
+        let client = offline_client();
+        client.keep_rows_in(&store);
+        {
+            let state = client.state.lock().unwrap();
+            assert_eq!(state.format, INDEX_FORMAT);
+            assert!(state.folders.is_empty(), "entries are read again");
+            assert_eq!(
+                state.origins["t2"],
+                ["INBOX"],
+                "trashed threads still go back"
+            );
+        }
+        for point in ["0", "1"] {
+            assert!(
+                client.history(point).unwrap_err().is::<HistoryExpired>(),
+                "{point}"
+            );
+        }
+
+        // One in the current format is taken up as it is.
+        store.save(INDEX, &old).unwrap();
+        let client = offline_client();
+        client.keep_rows_in(&store);
+        let state = client.state.lock().unwrap();
+        let entry = &state.folders["INBOX"].messages[&1];
+        assert_eq!(entry.authenticity(), crate::mail::Authenticity::Pass);
+        assert_eq!(state.seq, 1);
+    }
+
+    #[test]
+    fn a_message_in_two_folders_is_one_message_with_two_labels() {
+        let inbox = Folder {
+            name: "INBOX".into(),
+            role: Role::Inbox,
+        };
+        let work = Folder {
+            name: "Work".into(),
+            role: Role::Label,
+        };
+        let sent = Folder {
+            name: "Sent".into(),
+            role: Role::Sent,
+        };
+        let a = entry("<a@x>", "t", 1, false);
+        let a_copy = entry("<a@x>", "t", 1, true);
+        let reply = entry("<b@x>", "t", 2, true);
+        let row = summary(
+            "t",
+            &[(&inbox, &a), (&work, &a_copy), (&sent, &reply)],
+            false,
+        );
+        assert_eq!(row.message_count, 2);
+        // Read in one folder is read: IMAP flags are per copy, the app's are per message.
+        assert!(!row.unread);
+        assert!(row.labels.contains(&"INBOX".to_string()));
+        assert!(row.labels.contains(&label_id("Work")));
+        assert!(row.labels.contains(&"SENT".to_string()));
+        assert_eq!(row.snippet, "snippet <b@x>");
+        assert_eq!(row.timestamp_ms, 2);
+        // Done holds what is in no inbox: this thread is not.
+        assert!(!View::Done.takes(&row, None) || !row.labels.contains(&"INBOX".to_string()));
+    }
+
+    #[test]
+    fn gmails_labels_are_the_apps_own() {
+        let raw = [
+            "\\Inbox",
+            "\\Important",
+            "Work",
+            "\\Sent",
+            "Work",
+            "\\Starred",
+        ];
+        assert_eq!(
+            gmail_labels(raw.into_iter()),
+            vec!["INBOX".to_string(), label_id("Work"), "SENT".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_gmail_row_takes_its_labels_from_its_messages_and_done_is_what_is_nowhere_else() {
+        let all = Folder {
+            name: "[Gmail]/All Mail".into(),
+            role: Role::All,
+        };
+        let inbox = Folder {
+            name: "INBOX".into(),
+            role: Role::Inbox,
+        };
+        let labelled = |id: &str, labels: &[&str], seen: bool| Entry {
+            labels: Some(labels.iter().map(|l| l.to_string()).collect()),
+            ..entry(id, "t", 1, seen)
+        };
+        // In the inbox and in Work: every label, from one copy; All Mail is none.
+        let both = labelled("<a@x>", &["INBOX", &label_id("Work")], true);
+        let row = summary("t", &[(&inbox, &both), (&all, &both)], false);
+        assert!(row.labels.contains(&"INBOX".to_string()));
+        assert!(row.labels.contains(&label_id("Work")));
+        assert!(!row.labels.contains(&all.label()));
+        assert!(!gmail_done(&row));
+        // Archived: in All Mail alone, with no label. Done.
+        let archived = labelled("<a@x>", &[], false);
+        let row = summary("t", &[(&all, &archived)], false);
+        assert!(gmail_done(&row));
+        assert!(row.unread);
+        // Only the account's own message (Sent): not Done, and never unread.
+        let own = labelled("<a@x>", &["SENT"], false);
+        let row = summary("t", &[(&all, &own)], false);
+        assert!(!gmail_done(&row));
+        assert!(!row.unread);
+    }
+
+    #[test]
+    fn gmails_limits_are_busy_not_a_refusal() {
+        for said in [
+            "[THROTTLED] Too many requests",
+            "Some(Overquota) Account exceeded command or bandwidth limits.",
+            "[ALERT] Too many simultaneous connections. (Failure)",
+            "[UNAVAILABLE] Temporary System Problem",
+        ] {
+            assert!(limited_said(said), "{said}");
+        }
+        assert!(!limited_said(
+            "[AUTHENTICATIONFAILED] Invalid credentials (Failure)"
+        ));
+        // At sign-in: busy, not signed out.
+        let (result, _) = scripted_sign_in_to(
+            &crate::servers::gmail("ana@gmail.com"),
+            "* OK Gimap ready\r\n* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\na1 OK done\r\n+ \r\na2 NO [ALERT] Too many simultaneous connections. (Failure)\r\n",
+            &Secret::Password("pw".into()),
+        );
+        let error = result.unwrap_err();
+        assert!(error.is::<RateLimited>(), "{error:#}");
+        assert!(!error.is::<SignedOut>());
+    }
+
+    #[test]
+    fn rows_for_the_feed_come_from_the_index_in_one_pass() {
+        let client = offline_client();
+        let inbox = Folder {
+            name: "INBOX".into(),
+            role: Role::Inbox,
+        };
+        *client.folders.lock().unwrap() = Some(vec![inbox.clone()]);
+        let (t, u) = (thread_id("<a@x>"), thread_id("<c@x>"));
+        let mut known = Indexed::default();
+        known.messages.insert(1, entry("<a@x>", &t, 1, false));
+        known.messages.insert(2, entry("<b@x>", &t, 2, true));
+        known.messages.insert(3, entry("<c@x>", &u, 3, true));
+        client
+            .state
+            .lock()
+            .unwrap()
+            .folders
+            .insert("INBOX".into(), known);
+        let ids = [t.clone(), thread_id("<gone@x>"), u.clone()];
+        let rows = client.summaries(&ids, false).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows[1].is_none());
+        let row = rows[0].as_ref().unwrap();
+        assert_eq!(row.message_count, 2);
+        assert_eq!(row.snippet, client.summary(&t, false).unwrap().snippet);
+        assert_eq!(rows[2].as_ref().unwrap().id, u);
+    }
+
+    #[test]
+    fn a_message_sent_to_oneself_is_unread_while_its_inbox_copy_is() {
+        let inbox = Folder {
+            name: "INBOX".into(),
+            role: Role::Inbox,
+        };
+        let sent = Folder {
+            name: "Sent".into(),
+            role: Role::Sent,
+        };
+        let received = entry("<a@x>", "t", 1, false);
+        let own = entry("<a@x>", "t", 1, true);
+        // The Sent copy is read; the Inbox copy is not, and that one counts.
+        assert!(summary("t", &[(&inbox, &received), (&sent, &own)], false).unread);
+        let read = entry("<a@x>", "t", 1, true);
+        assert!(!summary("t", &[(&inbox, &read), (&sent, &own)], false).unread);
+        // Only in Sent: the account's own message, never unread.
+        let unseen_own = entry("<a@x>", "t", 1, false);
+        assert!(!summary("t", &[(&sent, &unseen_own)], false).unread);
+    }
+
+    #[test]
+    fn a_thread_has_files_when_any_message_does_and_none_only_once_all_were_looked_at() {
+        let inbox = Folder {
+            name: "INBOX".into(),
+            role: Role::Inbox,
+        };
+        let work = Folder {
+            name: "Work".into(),
+            role: Role::Label,
+        };
+        let mut a = entry("<a@x>", "t", 1, false);
+        a.has_attachments = Some(true);
+        let mut a_copy = entry("<a@x>", "t", 1, true);
+        a_copy.has_attachments = None;
+        let mut reply = entry("<b@x>", "t", 2, true);
+        reply.has_attachments = None;
+        // One message has files: so does the thread, whatever is not known of the other.
+        let copies = [(&inbox, &a), (&work, &a_copy), (&inbox, &reply)];
+        assert_eq!(summary("t", &copies, false).has_attachments, Some(true));
+        // None known to have files, and one not looked at: not known.
+        a.has_attachments = Some(false);
+        let copies = [(&inbox, &a), (&inbox, &reply)];
+        assert_eq!(summary("t", &copies, false).has_attachments, None);
+        // Every message looked at (a copy is enough): none.
+        reply.has_attachments = Some(false);
+        let copies = [(&inbox, &a), (&work, &a_copy), (&inbox, &reply)];
+        assert_eq!(summary("t", &copies, false).has_attachments, Some(false));
+    }
+
+    /// Whether the parts' outline of one FETCH answer, as the server sends it, has files.
+    fn attached(bodystructure: &str) -> bool {
+        has_attachment(&outline(bodystructure))
+    }
+
+    /// The parts' outline of one FETCH answer, as the server sends it.
+    fn outline(bodystructure: &str) -> imap_proto::BodyStructure<'static> {
+        let line = format!("* 1 FETCH (UID 7 BODYSTRUCTURE {bodystructure})\r\n");
+        let (_, response) = imap_proto::parser::parse_response(line.as_bytes()).unwrap();
+        let imap_proto::Response::Fetch(_, attributes) = response else {
+            panic!("not a FETCH: {response:?}");
+        };
+        attributes
+            .into_iter()
+            .find_map(|a| match a {
+                imap_proto::AttributeValue::BodyStructure(s) => Some(s.into_owned()),
+                _ => None,
+            })
+            .expect("a BODYSTRUCTURE")
+    }
+
+    #[test]
+    fn a_short_preview_is_made_again_from_the_html_version_where_it_is() {
+        let plain =
+            r#"("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 3000 60 NIL NIL NIL NIL)"#;
+        let html = r#"("text" "html" ("charset" "UTF-8") NIL NIL "QUOTED-PRINTABLE" 9000 120 NIL NIL NIL NIL)"#;
+        let file = r#"("text" "html" ("name" "page.html") NIL NIL "base64" 900 12 NIL ("attachment" ("filename" "page.html")) NIL NIL)"#;
+        let at = |bodystructure: &str| html_part(&outline(bodystructure), "");
+        let one = at(html).unwrap();
+        assert_eq!(one.section, "1");
+        assert_eq!(
+            one.head,
+            "Content-Type: text/html; charset=\"UTF-8\"\r\n\
+             Content-Transfer-Encoding: quoted-printable\r\n"
+        );
+        let alternative = format!(r#"({plain}{html} "alternative")"#);
+        assert_eq!(at(&alternative).unwrap().section, "2");
+        let mixed = format!(r#"({file}({plain}{html} "alternative") "mixed")"#);
+        assert_eq!(at(&mixed).unwrap().section, "2.2");
+        assert!(at(plain).is_none());
+        assert!(at(file).is_none());
+
+        // Due with an HTML version, or where the server makes previews; not without
+        // the outline, where only the server can.
+        let full = vec![b'x'; ROW_TEXT_BYTES];
+        let due = preview_due(false, "", Some(&full), Some(&outline(&alternative))).unwrap();
+        assert!(due.alternative && due.html.is_some());
+        assert!(preview_due(false, "", Some(&full), Some(&outline(plain))).is_none());
+        assert!(preview_due(false, "", Some(&full), None).is_none());
+        assert!(preview_due(true, "", Some(&full), None).is_some_and(|d| d.html.is_none()));
+    }
+
+    #[test]
+    fn folders_are_named_by_path_whatever_the_server_separator() {
+        // "/" and no prefix: names as they are.
+        let slash = Hierarchy::of(
+            [
+                ("INBOX", Some("/")),
+                ("Sent", Some("/")),
+                ("Finance/Taxes", Some("/")),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(slash, Hierarchy::default());
+        assert_eq!(slash.path("Finance/Taxes"), "Finance/Taxes");
+        assert_eq!(slash.folder(" Finance / Taxes ").unwrap(), "Finance/Taxes");
+        assert_eq!(
+            slash.folder("Reisen & Pläne/2026").unwrap(),
+            "Reisen &- Pl&AOQ-ne/2026"
+        );
+
+        // "." with every folder under the inbox (Courier, cPanel's Dovecot).
+        let dots = Hierarchy::of(
+            [
+                ("INBOX", Some(".")),
+                ("INBOX.Sent", Some(".")),
+                ("INBOX.Finance", Some(".")),
+                ("INBOX.Finance.Taxes", Some(".")),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(dots.separator, '.');
+        assert_eq!(dots.prefix, "INBOX.");
+        assert_eq!(dots.path("INBOX.Finance.Taxes"), "Finance/Taxes");
+        assert_eq!(
+            dots.folder("Finance/Investing").unwrap(),
+            "INBOX.Finance.Investing"
+        );
+        assert_eq!(dots.folder("Travel").unwrap(), "INBOX.Travel");
+        assert!(
+            dots.folder("v1.2").is_err(),
+            "a dot would make a folder inside"
+        );
+
+        // "." with folders beside the inbox: no prefix.
+        let beside = Hierarchy::of(
+            [
+                ("INBOX", Some(".")),
+                ("Sent", Some(".")),
+                ("Clients.Acme", Some(".")),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(beside.prefix, "");
+        assert_eq!(beside.path("Clients.Acme"), "Clients/Acme");
+        assert_eq!(beside.folder("Clients/Beta").unwrap(), "Clients.Beta");
+
+        // No separator given (a flat server): "/".
+        assert_eq!(
+            Hierarchy::of([("INBOX", None)].into_iter()),
+            Hierarchy::default()
+        );
+    }
+
+    #[test]
+    fn a_label_path_needs_a_name_in_every_part() {
+        assert_eq!(
+            label_path(" Finance / Taxes ").unwrap(),
+            ["Finance", "Taxes"]
+        );
+        for bad in ["", " ", "a//b", "/a", "a/", "bad\nname"] {
+            assert!(label_path(bad).is_err(), "{bad:?}");
+        }
+        assert!(label_path(&"x".repeat(201)).is_err());
+    }
+
+    #[test]
+    fn bodystructure_tells_files_attached() {
+        // Text and a PDF attached.
+        assert!(attached(
+            r#"(("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)("APPLICATION" "PDF" ("NAME" "Plan.pdf") NIL NIL "BASE64" 4200 NIL ("ATTACHMENT" ("FILENAME" "Plan.pdf")) NIL NIL) "MIXED" ("BOUNDARY" "b1") NIL NIL NIL)"#
+        ));
+        // Only text, without extension data.
+        assert!(!attached(
+            r#"("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 12 1)"#
+        ));
+        // A message that is one file, named only by its Content-Type.
+        assert!(attached(
+            r#"("APPLICATION" "PDF" ("NAME" "Plan.pdf") NIL NIL "BASE64" 4200)"#
+        ));
+        // A part called an attachment with no name is not a file (the reader agrees).
+        assert!(!attached(
+            r#"(("TEXT" "PLAIN" NIL NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)("APPLICATION" "OCTET-STREAM" NIL NIL NIL "BASE64" 10 NIL ("ATTACHMENT" NIL) NIL NIL) "MIXED" ("BOUNDARY" "b1") NIL NIL NIL)"#
+        ));
+        // A name in RFC 2231 pieces.
+        assert!(attached(
+            r#"(("TEXT" "PLAIN" NIL NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)("APPLICATION" "ZIP" NIL NIL NIL "BASE64" 5000 NIL ("ATTACHMENT" ("FILENAME*0*" "utf-8''Pl%C3%A0n" "FILENAME*1" ".zip")) NIL NIL) "MIXED" ("BOUNDARY" "b1") NIL NIL NIL)"#
+        ));
+    }
+
+    #[test]
+    fn bodystructure_leaves_out_images_in_the_body_and_reads_nested_parts() {
+        // related( alternative(text, html), the logo inline with a Content-ID ): no files.
+        let logo = r#"((("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)("TEXT" "HTML" ("CHARSET" "utf-8") NIL NIL "7BIT" 40 2 NIL NIL NIL NIL) "ALTERNATIVE" ("BOUNDARY" "b3") NIL NIL NIL)("IMAGE" "PNG" ("NAME" "logo.png") "<logo1>" NIL "BASE64" 900 NIL ("INLINE" ("FILENAME" "logo.png")) NIL NIL) "RELATED" ("BOUNDARY" "b2") NIL NIL NIL)"#;
+        assert!(!attached(logo));
+        // mixed( that, a photo inline without a Content-ID ): the photo is a file.
+        let photo = format!(
+            r#"({logo}("IMAGE" "JPEG" ("NAME" "photo.jpg") NIL NIL "BASE64" 9000 NIL ("INLINE" ("FILENAME" "photo.jpg")) NIL NIL) "MIXED" ("BOUNDARY" "b1") NIL NIL NIL)"#
+        );
+        assert!(attached(&photo));
+        // A forwarded message named as a file is one.
+        let named = r#"(("TEXT" "PLAIN" NIL NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)("MESSAGE" "RFC822" NIL NIL NIL "7BIT" 800 ("Mon, 1 Dec 2025 10:00:00 +0000" "Fwd" NIL NIL NIL NIL NIL NIL NIL "<f@x>") ("TEXT" "PLAIN" NIL NIL NIL "7BIT" 10 1 NIL NIL NIL NIL) 12 NIL ("ATTACHMENT" ("FILENAME" "fwd.eml")) NIL NIL) "MIXED" ("BOUNDARY" "b1") NIL NIL NIL)"#;
+        assert!(attached(named));
+        // One shown in the message, unnamed: what is inside it is not looked at, as the
+        // reader does not list it.
+        let inside = r#"(("TEXT" "PLAIN" NIL NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)("MESSAGE" "RFC822" NIL NIL NIL "7BIT" 800 ("Mon, 1 Dec 2025 10:00:00 +0000" "Fwd" NIL NIL NIL NIL NIL NIL NIL "<f@x>") ("APPLICATION" "PDF" ("NAME" "inner.pdf") NIL NIL "BASE64" 10 NIL ("ATTACHMENT" ("FILENAME" "inner.pdf")) NIL NIL) 12 NIL ("INLINE" NIL) NIL NIL) "MIXED" ("BOUNDARY" "b1") NIL NIL NIL)"#;
+        assert!(!attached(inside));
+        // Outlook's signature images: related( html, images with a Content-ID and a name
+        // but no disposition, or one called an attachment ): no files.
+        let outlook = r#"(("TEXT" "HTML" ("CHARSET" "utf-8") NIL NIL "7BIT" 40 2 NIL NIL NIL NIL)("IMAGE" "PNG" ("NAME" "image001.png") "<image001.png@01DD8631.E3EDE0C0>" NIL "BASE64" 2000 NIL NIL NIL NIL)("IMAGE" "PNG" ("NAME" "image002.png") "<image002.png@01DD8631.E3EDE0C0>" NIL "BASE64" 4000 NIL ("ATTACHMENT" ("FILENAME" "image002.png")) NIL NIL) "RELATED" ("BOUNDARY" "b2") NIL NIL NIL)"#;
+        assert!(!attached(outlook));
+        // mixed( that, an image with a Content-ID outside the related part ): a file.
+        let beside = format!(
+            r#"({outlook}("IMAGE" "PNG" ("NAME" "image003.png") "<image003.png@01DD8631.E3EDE0C0>" NIL "BASE64" 1000 NIL NIL NIL NIL) "MIXED" ("BOUNDARY" "b1") NIL NIL NIL)"#
+        );
+        assert!(attached(&beside));
+    }
+
+    #[test]
+    fn the_row_fetch_asks_for_the_parts_outline() {
+        assert!(ROW_FETCH.contains("BODYSTRUCTURE"));
+        assert!(ROW_FETCH.starts_with('(') && ROW_FETCH.ends_with(')'));
+        assert!(ROW_FETCH.contains(&format!("<0.{ROW_TEXT_BYTES}>")));
+    }
+
+    #[test]
+    fn the_servers_previews_are_read_quoted_literal_or_nil() {
+        let reply = b"* 1 FETCH (UID 4 PREVIEW \"Lunch at \\\"noon\\\"?\")\r\n\
+                      * 2 FETCH (UID 7 PREVIEW {10}\r\nCaf\xc3\xa9 open)\r\n\
+                      * 3 FETCH (UID 9 PREVIEW NIL)\r\n\
+                      * 4 FETCH (FLAGS (\\Seen) UID 12)\r\n\
+                      * 5 EXISTS\r\n";
+        assert_eq!(
+            previews(reply),
+            vec![(4, "Lunch at \"noon\"?".into()), (7, "Café open".into())]
+        );
+    }
+
+    #[test]
+    fn the_server_is_asked_for_a_preview_only_when_the_start_said_little() {
+        let full = vec![b'x'; ROW_TEXT_BYTES];
+        let short = b"Hi".as_slice();
+        assert!(preview_due(true, "", Some(&full), None).is_some());
+        assert!(preview_due(true, "Delta", Some(&full), None).is_some());
+        // The whole text was there, or the preview says enough, or the server can't.
+        assert!(preview_due(true, "Hi", Some(short), None).is_none());
+        let long = "Your flight to Lisbon is confirmed, see the details below";
+        assert!(preview_due(true, long, Some(&full), None).is_none());
+        assert!(preview_due(false, "", Some(&full), None).is_none());
+    }
+}
+
+/// Against real servers, when asked for (`cargo test -- --ignored live`): IMAP on
+/// localhost:10993 and SMTP on localhost:10587 (STARTTLS), any user with password "pass",
+/// their CA in NIMBRA_TEST_CA. See tasks/todo.md for the containers.
+#[cfg(test)]
+mod live {
+    use super::*;
+    use crate::servers::Server;
+
+    fn client(user: &str) -> Client {
+        let servers = Servers {
+            username: user.to_string(),
+            imap: Server::new("localhost", 10993, Security::Tls),
+            smtp: Server::new("localhost", 10587, Security::StartTls),
+        };
+        Client::new(
+            "acct".into(),
+            user.to_string(),
+            servers,
+            Credential::Password("pass".into()),
+        )
+    }
+
+    fn put(client: &Client, folder: &str, raw: &str, seen: bool) {
+        client
+            .with(false, |c| {
+                let flags = if seen {
+                    vec![::imap::types::Flag::Seen]
+                } else {
+                    vec![]
+                };
+                c.session
+                    .append(folder, raw.as_bytes())
+                    .flags(flags)
+                    .finish()?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn mail(id: &str, subject: &str, extra: &str, body: &str) -> String {
+        format!(
+            "From: Ana <ana@example.com>\r\nTo: me@example.org\r\nSubject: {subject}\r\n\
+             Date: Mon, 23 Nov 2026 10:00:00 +0000\r\nMessage-ID: {id}\r\n{extra}\
+             MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n{body}\r\n"
+        )
+    }
+
+    #[test]
+    #[ignore]
+    fn live_people_of_sent_and_received_mail_a_page_at_a_time() {
+        let user = format!("p{}@example.org", std::process::id());
+        let c = client(&user);
+        for i in 0..PEOPLE_PAGE + 5 {
+            let raw = format!(
+                "From: {user}\r\nTo: \"Lima, Ana\" <ana{i}@example.com>\r\nCc: Bo <bo@example.com>\r\n\
+                 Subject: s\r\nDate: Mon, 23 Nov 2026 10:00:00 +0000\r\nMessage-ID: <s{i}@x>\r\n\r\nHi\r\n"
+            );
+            put(&c, "Sent", &raw, true);
+        }
+        put(
+            &c,
+            "INBOX",
+            &mail("<r1@x>", "Hello", "Cc: Cy <cy@example.com>\r\n", "Hi"),
+            false,
+        );
+
+        let (first, next) = c.people_page(true, None).unwrap();
+        assert_eq!(first.len(), PEOPLE_PAGE);
+        assert!(first.iter().all(|m| m.sent));
+        assert_eq!(first[0].to[0].name, "Lima, Ana");
+        assert_eq!(first[0].cc[0].address, "bo@example.com");
+        assert!(first[0].timestamp_ms > 0);
+        let (rest, after) = c.people_page(true, next.as_deref()).unwrap();
+        assert_eq!(rest.len(), 5);
+        assert_eq!(after, None);
+        let mut every: Vec<String> = first
+            .iter()
+            .chain(&rest)
+            .map(|m| m.to[0].address.clone())
+            .collect();
+        every.sort();
+        every.dedup();
+        assert_eq!(
+            every.len(),
+            PEOPLE_PAGE + 5,
+            "no message twice, none left out"
+        );
+
+        let (received, next) = c.people_page(false, None).unwrap();
+        assert_eq!(next, None);
+        assert_eq!(received.len(), 1);
+        assert!(!received[0].sent);
+        assert_eq!(received[0].from.address, "ana@example.com");
+        assert_eq!(received[0].cc[0].address, "cy@example.com");
+        // Read without marking it read.
+        let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert!(rows[0].unread);
+        assert_eq!(rows[0].people[0].cc[0].address, "cy@example.com");
+        assert!(c.people_page(true, Some("not a uid")).is_err());
+    }
+
+    /// A message opens while the connection is busy (a look at every folder can hold it
+    /// for seconds): on the reader connection, without waiting.
+    #[test]
+    #[ignore]
+    fn live_a_message_opens_while_the_connection_is_busy() {
+        let user = format!("b{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        put(&c, "INBOX", &mail("<busy@x>", "Hi", "", "Hello."), false);
+        let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let busy = Duration::from_secs(3);
+        std::thread::scope(|scope| {
+            let (held, holding) = std::sync::mpsc::channel();
+            let c = &c;
+            scope.spawn(move || {
+                c.with(true, |_| {
+                    held.send(()).unwrap();
+                    std::thread::sleep(busy);
+                    Ok(())
+                })
+                .unwrap();
+            });
+            holding.recv().unwrap();
+            let asked = Instant::now();
+            let messages = c.thread(&rows[0].id).unwrap();
+            assert_eq!(messages.len(), 1);
+            assert!(asked.elapsed() < busy, "waited {:?}", asked.elapsed());
+        });
+    }
+
+    /// Folders nest by path, whatever the server's separator: run it against the "/"
+    /// Dovecot of `docs/testing.md`, and one with `separator = .` and `prefix = INBOX.`.
+    #[test]
+    #[ignore]
+    fn live_folders_nest_by_path() {
+        let user = format!("n{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        let names = |c: &Client| -> Vec<String> {
+            c.labels().unwrap().into_iter().map(|l| l.name).collect()
+        };
+        let clients = c.create_label("Clients").unwrap();
+        let acme = c.create_label("Clients/Acme").unwrap();
+        assert_eq!(acme.name, "Clients/Acme");
+        let mut listed = names(&c);
+        listed.retain(|n| n.starts_with("Clients"));
+        assert_eq!(listed, ["Clients", "Clients/Acme"]);
+        // Moved inside another folder (made on the way): Acme goes along.
+        c.rename_label(&clients.id, "Work/Clients").unwrap();
+        let listed = names(&c);
+        assert!(listed.contains(&"Work/Clients".to_string()), "{listed:?}");
+        assert!(
+            listed.contains(&"Work/Clients/Acme".to_string()),
+            "{listed:?}"
+        );
+        assert!(
+            !listed.iter().any(|n| n.starts_with("Clients")),
+            "{listed:?}"
+        );
+        // Not inside itself.
+        let moved = c
+            .labels()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.name == "Work/Clients")
+            .unwrap();
+        assert!(
+            c.rename_label(&moved.id, "Work/Clients/Acme/Clients")
+                .is_err()
+        );
+        // Back to the top.
+        c.rename_label(&moved.id, "Customers").unwrap();
+        let listed = names(&c);
+        assert!(listed.contains(&"Customers/Acme".to_string()), "{listed:?}");
+    }
+
+    /// The background fill keeps mail in every folder, past the first sixty-odd, with its
+    /// messages: it opens and is found by its words on the device.
+    #[test]
+    #[ignore]
+    fn live_the_fill_keeps_every_folders_mail_with_its_messages() {
+        use crate::mailstore::{MailStore, Step, backfill_step};
+        let user = format!("k{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        for n in 0..MAX_LABEL_FOLDERS + 10 {
+            c.create_label(&format!("F{n:03}")).unwrap();
+        }
+        let last = format!("F{:03}", MAX_LABEL_FOLDERS + 9);
+        put(
+            &c,
+            &last,
+            &mail("<far@x>", "Far away", "", "Tangerine."),
+            true,
+        );
+        put(
+            &c,
+            "INBOX",
+            &mail("<near@x>", "Close by", "", "Hello."),
+            true,
+        );
+        let db = MailStore::temp();
+        db.set_window(crate::mailstore::Window::Everything).unwrap();
+        let mut steps = 0;
+        while backfill_step(&c, &db).unwrap() == Step::More {
+            steps += 1;
+            assert!(steps < 20);
+        }
+        let found = db
+            .search(&Query::parse("Tangerine").unwrap(), 10, |_| None)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].loaded);
+        assert_eq!(db.counts().unwrap(), (2, 2));
+        std::fs::remove_file(db.path()).ok();
+    }
+
+    #[test]
+    #[ignore]
+    fn live_the_inbox_shows_after_one_fetch_and_fills_in_the_background() {
+        let user = format!("f{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        c.profile().unwrap();
+        for n in 0..450 {
+            put(
+                &c,
+                "INBOX",
+                &mail(&format!("<b{n}@x>"), &format!("B{n}"), "", "."),
+                true,
+            );
+        }
+        let count = |c: &Client| c.state.lock().unwrap().folders["INBOX"].messages.len();
+
+        // The first page needs the newest `FIRST` alone.
+        let (rows, next) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert_eq!(rows.len(), 30);
+        // All the same date: every row is one of the newest `FIRST`.
+        let newest = |r: &Summary| r.subject[1..].parse::<usize>().unwrap() >= 450 - FIRST;
+        assert!(rows.iter().all(newest));
+        assert!(next.is_some());
+        assert_eq!(count(&c), FIRST);
+
+        // Each look adds `MORE`, up to `WINDOW`, and no further.
+        c.sync_watched(true).unwrap();
+        assert_eq!(count(&c), FIRST + MORE);
+        c.sync_watched(true).unwrap();
+        c.sync_watched(true).unwrap();
+        assert_eq!(count(&c), WINDOW);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_a_preview_the_start_of_the_text_could_not_make_is_made_again() {
+        let user = format!("f{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        c.profile().unwrap();
+        // HTML alone, its first bytes all styles.
+        let styles = ".a{color:#123456}\r\n".repeat(150);
+        let html = format!(
+            "From: Shop <shop@example.com>\r\nTo: me@example.org\r\nSubject: Sale\r\n\
+             Date: Mon, 23 Nov 2026 10:00:00 +0000\r\nMessage-ID: <sale@x>\r\n\
+             MIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n\
+             <html><head><style>{styles}</style></head>\
+             <body><p>Last call for the winter sale.</p></body></html>\r\n"
+        );
+        put(&c, "INBOX", &html, true);
+        // A text version that is only links; its HTML version has the words.
+        let links = "https://click.example.com/u/?qs=4f9a8b7c6d5e4f3a2b1c0d9e8f7a6b\r\n".repeat(40);
+        let flight = format!(
+            "From: Air <air@example.com>\r\nTo: me@example.org\r\nSubject: Flight\r\n\
+             Date: Mon, 23 Nov 2026 10:00:00 +0000\r\nMessage-ID: <flight@x>\r\n\
+             MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{links}\
+             --b\r\nContent-Type: text/html; charset=utf-8\r\n\
+             Content-Transfer-Encoding: quoted-printable\r\n\r\n\
+             <p style=3D\"color:red\">Your flight to Lisbon is confirmed.</p>\r\n--b--\r\n"
+        );
+        put(&c, "INBOX", &flight, true);
+        put(&c, "INBOX", &mail("<lunch@x>", "Lunch", "", "Lunch?"), true);
+        let snippet = |subject: &str| {
+            let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+            rows.into_iter()
+                .find(|r| r.subject == subject)
+                .unwrap()
+                .snippet
+        };
+        assert_eq!(snippet("Sale"), "");
+        assert_eq!(snippet("Flight"), "");
+        assert_eq!(snippet("Lunch"), "Lunch?");
+
+        let start = c.state.lock().unwrap().seq.to_string();
+        let changes = c.history(&start).unwrap();
+        assert_eq!(changes.threads.len(), 2);
+        assert_eq!(snippet("Sale"), "Last call for the winter sale.");
+        assert_eq!(snippet("Flight"), "Your flight to Lisbon is confirmed.");
+        // Asked once.
+        let state = c.state.lock().unwrap();
+        let mut entries = state.folders["INBOX"].messages.values();
+        assert!(entries.all(|e| e.preview_due.is_none()));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_a_quiet_connection_that_was_dropped_is_opened_again() {
+        let user = format!("f{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        c.profile().unwrap();
+        // Quiet for longer than `PROBE_AFTER`, and cut meanwhile without a word.
+        {
+            let mut slot = c.connection.lock().unwrap();
+            let connection = slot.as_mut().unwrap();
+            connection.used = Instant::now() - PROBE_AFTER - Duration::from_secs(1);
+            let socket = connection.socket.as_ref().unwrap();
+            socket.shutdown(std::net::Shutdown::Both).unwrap();
+        }
+        let started = Instant::now();
+        c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert!(started.elapsed() < PROBE_WAIT + Duration::from_secs(5));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_a_large_folder_is_indexed_a_window_at_a_time_by_position() {
+        let user = format!("f{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        c.profile().unwrap();
+        for n in 0..700 {
+            put(
+                &c,
+                "Archive",
+                &mail(&format!("<w{n}@x>"), &format!("M{n}"), "", "."),
+                true,
+            );
+        }
+        let archive = Folder {
+            name: "Archive".into(),
+            role: Role::Archive,
+        };
+        let known = |c: &Client| c.state.lock().unwrap().folders["Archive"].clone();
+        c.with(false, |conn| c.sync_folder(conn, &archive)).unwrap();
+        let first = known(&c);
+        assert_eq!(first.messages.len(), FIRST);
+        assert!(!first.complete);
+
+        // The oldest known goes: the next window is found by UID instead, all the same.
+        c.with(false, |conn| {
+            Client::select(conn, "Archive")?;
+            conn.session
+                .uid_store(first.oldest.to_string(), "+FLAGS (\\Deleted)")?;
+            conn.session.expunge()?;
+            Ok(())
+        })
+        .unwrap();
+        while c
+            .with(false, |conn| c.extend_folder(conn, &archive))
+            .unwrap()
+        {}
+        let all: HashSet<u32> = c
+            .with(false, |conn| {
+                Client::select(conn, "Archive")?;
+                Ok(conn.session.uid_search("ALL")?)
+            })
+            .unwrap();
+        let last = known(&c);
+        assert!(last.complete);
+        assert_eq!(all.len(), 699);
+        // Every message there is indexed (the one that went, kept until the next look).
+        assert!(all.iter().all(|uid| last.messages.contains_key(uid)));
+        assert_eq!(last.oldest, *all.iter().min().unwrap());
+    }
+
+    #[test]
+    #[ignore]
+    fn live_the_inbox_shows_before_other_folders_are_indexed() {
+        let user = format!("f{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        let (_, start) = c.profile().unwrap();
+        let work = c.create_label("Work").unwrap();
+        let raw = mail("<f1@x>", "Plans", "", "Soon.");
+        put(&c, "INBOX", &raw, true);
+        put(&c, "Work", &raw, true);
+
+        // The first page waits for the inbox, not for Sent, Drafts or Work.
+        let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let plans = rows.iter().find(|r| r.subject == "Plans").unwrap();
+        assert!(!plans.labels.contains(&work.id), "{:?}", plans.labels);
+        let indexed = |c: &Client, name: &str| c.state.lock().unwrap().folders.contains_key(name);
+        assert!(!indexed(&c, "Work"));
+
+        // A look for changes indexes it, and says the thread changed: its row has Work now.
+        let changes = c.history(&start).unwrap();
+        assert!(indexed(&c, "Work"));
+        assert!(changes.threads.contains(&plans.id), "{changes:?}");
+        let again = c.summary(&plans.id, false).unwrap();
+        assert!(again.labels.contains(&work.id), "{:?}", again.labels);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_a_whole_mailbox() {
+        let user = format!("t{}@example.org", std::process::id());
+        let c = client(&user);
+        assert!(check_login(&c.servers, Credential::Password("pass".into())).is_ok());
+        assert!(
+            check_login(&c.servers, Credential::Password("wrong".into()))
+                .is_err_and(|e| e.is::<SignedOut>()),
+            "a wrong password is a sign-in to fix"
+        );
+        let (email, start) = c.profile().unwrap();
+        assert_eq!(email, user);
+
+        // Two messages of one thread in the inbox, one unread; a reply in Sent.
+        put(
+            &c,
+            "INBOX",
+            &mail("<1@x>", "Trip", "", "Shall we go?"),
+            true,
+        );
+        put(
+            &c,
+            "INBOX",
+            &mail(
+                "<2@x>",
+                "Re: Trip",
+                "In-Reply-To: <1@x>\r\nReferences: <1@x>\r\n",
+                "Yes, Friday.",
+            ),
+            false,
+        );
+        put(
+            &c,
+            "Sent",
+            &mail(
+                "<3@x>",
+                "Re: Trip",
+                "In-Reply-To: <2@x>\r\nReferences: <1@x> <2@x>\r\n",
+                "Great.",
+            ),
+            true,
+        );
+        put(
+            &c,
+            "INBOX",
+            &mail("<4@x>", "Invoice", "", "Due soon."),
+            true,
+        );
+
+        let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "{:?}",
+            rows.iter().map(|r| &r.subject).collect::<Vec<_>>()
+        );
+        let trip = rows.iter().find(|r| r.subject == "Trip").unwrap();
+        // The first page did not wait for Sent: the reply is in the thread once opened,
+        // and on its row after.
+        assert_eq!(trip.message_count, 2);
+        let messages = c.thread(&trip.id).unwrap();
+        assert_eq!(messages.len(), 3);
+        let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let trip = rows.iter().find(|r| r.subject == "Trip").unwrap();
+        assert_eq!(trip.message_count, 3);
+        assert!(trip.unread);
+        assert!(trip.labels.contains(&"SENT".to_string()));
+        assert_eq!(trip.snippet, "Great.");
+        assert_eq!(messages[0].message_id, "<1@x>");
+        // The reply in Sent is the account's own copy; what arrived in INBOX is not.
+        let own: Vec<(&str, bool)> = messages
+            .iter()
+            .map(|m| (m.message_id.as_str(), m.own_copy))
+            .collect();
+        assert_eq!(own, [("<1@x>", false), ("<2@x>", false), ("<3@x>", true)]);
+
+        // The feed sees a new unread message arriving.
+        let changes = c.history(&start).unwrap();
+        let at = changes.latest.clone();
+        put(
+            &c,
+            "INBOX",
+            &mail(
+                "<5@x>",
+                "Re: Trip",
+                "In-Reply-To: <3@x>\r\nReferences: <1@x> <3@x>\r\n",
+                "See you.",
+            ),
+            false,
+        );
+        let changes = c.history(&at).unwrap();
+        assert_eq!(changes.new_unread_inbox, vec![trip.id.clone()]);
+
+        // Read, star, archive (Done), back.
+        c.change(&trip.id, Change::MarkRead).unwrap();
+        c.change(&trip.id, Change::Star).unwrap();
+        let row = c.summary(&trip.id, false).unwrap();
+        assert!(!row.unread && row.starred);
+        c.change(&trip.id, Change::Archive).unwrap();
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert!(!inbox.iter().any(|r| r.id == trip.id));
+        let (done, _) = c.threads_page(View::Done, None, 30, None).unwrap();
+        assert!(
+            done.iter().any(|r| r.id == trip.id),
+            "archived mail is in Done"
+        );
+        c.change(&trip.id, Change::Unarchive).unwrap();
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert!(inbox.iter().any(|r| r.id == trip.id));
+        let (starred, _) = c.threads_page(View::Starred, None, 30, None).unwrap();
+        assert!(starred.iter().any(|r| r.id == trip.id));
+
+        // Back from a snooze: out of Done into the inbox, unread; the reply stays in Sent
+        // only, and nothing is left behind in Archive.
+        c.change(&trip.id, Change::Archive).unwrap();
+        c.relabel(&trip.id, &["INBOX", "UNREAD"], &[]).unwrap();
+        let row = c.summary(&trip.id, false).unwrap();
+        assert!(row.unread && row.labels.contains(&"INBOX".to_string()));
+        let (done, _) = c.threads_page(View::Done, None, 30, None).unwrap();
+        assert!(
+            !done.iter().any(|r| r.id == trip.id),
+            "a copy stayed in Archive"
+        );
+        let copied = c
+            .with(true, |conn| {
+                conn.selected = None;
+                conn.session.examine("INBOX")?;
+                Ok(conn
+                    .session
+                    .uid_search("HEADER Message-ID \"<3@x>\"")?
+                    .len())
+            })
+            .unwrap();
+        assert_eq!(copied, 0, "the user's own reply was copied into the inbox");
+
+        // Labels are folders.
+        let label = c.create_label("Reisen & Pläne").unwrap();
+        assert!(
+            c.labels()
+                .unwrap()
+                .iter()
+                .any(|l| l.name == "Reisen & Pläne")
+        );
+        c.add_label(&trip.id, &label.id).unwrap();
+        let row = c.summary(&trip.id, false).unwrap();
+        assert!(row.labels.contains(&label.id) && row.labels.contains(&"INBOX".to_string()));
+        assert!(
+            !c.folders_only(),
+            "a server that copies is not one folder per message"
+        );
+        let (in_label, _) = c
+            .threads_page(View::Label(0), Some(&label.id), 30, None)
+            .unwrap();
+        assert!(in_label.iter().any(|r| r.id == trip.id));
+        c.remove_label(&trip.id, &label.id).unwrap();
+        assert!(
+            !c.summary(&trip.id, false)
+                .unwrap()
+                .labels
+                .contains(&label.id)
+        );
+        c.rename_label(&label.id, "Travel").unwrap();
+        let travel = c
+            .labels()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.name == "Travel")
+            .unwrap();
+        c.delete_label(&travel.id).unwrap();
+        assert!(c.labels().unwrap().is_empty());
+
+        // Trash and back to where it was.
+        let invoice = inbox
+            .iter()
+            .find(|r| r.subject == "Invoice")
+            .unwrap()
+            .id
+            .clone();
+        c.change(&invoice, Change::Trash).unwrap();
+        let (trash, _) = c.threads_page(View::Trash, None, 30, None).unwrap();
+        assert!(trash.iter().any(|r| r.id == invoice));
+        c.change(&invoice, Change::Untrash).unwrap();
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert!(inbox.iter().any(|r| r.id == invoice));
+
+        // A draft: saved, saved over, read back, deleted.
+        let draft = Outgoing {
+            to: "bo@example.com".into(),
+            bcc: "hidden@example.com".into(),
+            subject: "Plans".into(),
+            body: "First go".into(),
+            ..Default::default()
+        };
+        let first = c.save_draft(None, &draft).unwrap();
+        let second = c
+            .save_draft(
+                Some(&first.id),
+                &Outgoing {
+                    body: "Second go".into(),
+                    ..draft.clone()
+                },
+            )
+            .unwrap();
+        let (drafts, _) = c.threads_page(View::Drafts, None, 30, None).unwrap();
+        assert_eq!(drafts.len(), 1);
+        // Where the save said it is: Drafts lists it in that thread, and its id reads it.
+        assert_eq!(second.thread_id, drafts[0].id);
+        let read = c.draft_for_thread(&drafts[0].id).unwrap();
+        assert_eq!(read.id, second.id);
+        assert_eq!(read.thread_id, drafts[0].id);
+        assert!(read.body.contains("Second go"));
+        assert!(read.bcc.contains("hidden@example.com"));
+        let by_id = c.draft(&second.id).unwrap();
+        assert_eq!(by_id.thread_id, second.thread_id);
+        assert!(by_id.body.contains("Second go"));
+        assert!(c.draft(&first.id).err().unwrap().is::<DraftGone>());
+        c.delete_draft(&second.id).unwrap();
+        let (drafts, _) = c.threads_page(View::Drafts, None, 30, None).unwrap();
+        assert!(drafts.is_empty());
+
+        // Sending: SMTP, then a copy in Sent without its Bcc.
+        let sent = Outgoing {
+            to: "bo@example.com".into(),
+            bcc: "hidden@example.com".into(),
+            subject: "Hello from IMAP".into(),
+            body: "Sent over SMTP".into(),
+            ..Default::default()
+        };
+        c.send_message(&sent).unwrap();
+        let (rows, _) = c.threads_page(View::Sent, None, 30, None).unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r.subject == "Hello from IMAP")
+            .expect("filed in Sent");
+        let message = &c.thread(&row.id).unwrap()[0];
+        assert!(!message.others.iter().any(|a| a.contains("hidden")));
+
+        // Search.
+        let (found, _) = c
+            .threads_page(View::Search, Some("Friday"), 30, None)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, trip.id);
+        let (found, _) = c
+            .threads_page(View::Search, Some("from:ana invoice"), 30, None)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+
+        // Counts, and the index kept over a new connection.
+        let counts = c.counts(&["INBOX".to_string(), "DRAFT".to_string()]);
+        assert!(counts.contains_key("INBOX"));
+    }
+
+    /// A message just sent comes with the next look for changes, also while IDLE listens
+    /// (when Sent is otherwise looked at only every `SLOW_SYNC`).
+    #[test]
+    #[ignore]
+    fn live_a_sent_message_comes_with_the_next_look_while_idle_listens() {
+        let user = format!("sent{}@example.org", std::process::id());
+        let c = client(&user);
+        c.threads_page(View::Sent, None, 30, None).unwrap();
+        c.sync_watched(true).unwrap();
+        c.watch.listening(true);
+        let (_, start) = c.profile().unwrap();
+        let sent = Outgoing {
+            to: "bo@example.com".into(),
+            subject: "Just sent".into(),
+            body: "Hi".into(),
+            ..Default::default()
+        };
+        c.send_message(&sent).unwrap();
+        let changes = c.history(&start).unwrap();
+        let rows = c.summaries(&changes.threads, true).unwrap();
+        assert!(
+            rows.iter().flatten().any(|r| r.subject == "Just sent"),
+            "not in the changes"
+        );
+    }
+
+    /// A server that files what it sends in Sent itself, three seconds later: Nimbra
+    /// files no second copy.
+    #[test]
+    #[ignore]
+    fn live_a_copy_the_server_files_late_is_not_filed_twice() {
+        let user = format!("late{}@example.org", std::process::id());
+        let c = client(&user);
+        let draft = Outgoing {
+            to: "bo@example.com".into(),
+            subject: "Filed late".into(),
+            body: "Hi".into(),
+            ..Default::default()
+        };
+        let saved = c.save_draft(None, &draft).unwrap();
+        let raw = mail(&saved.message_id, "Filed late", "", "Hi");
+        let server = std::thread::spawn({
+            let user = user.clone();
+            move || {
+                std::thread::sleep(Duration::from_secs(3));
+                put(&client(&user), "Sent", &raw, true);
+            }
+        });
+        c.send_saved_draft(&saved.id).unwrap();
+        server.join().unwrap();
+        let copies = c
+            .with(false, |x| {
+                Client::select(x, "Sent")?;
+                let id = quote(&saved.message_id)?;
+                Ok(x.session
+                    .uid_search(format!("HEADER Message-ID {id}"))?
+                    .len())
+            })
+            .unwrap();
+        assert_eq!(copies, 1, "two copies in Sent");
+    }
+
+    /// Runs a command on `client`'s own connection, with INBOX selected: what another
+    /// mail app on the same account would do.
+    fn elsewhere(client: &Client, command: impl Fn(&mut Session) -> ::imap::Result<()>) {
+        client
+            .with(false, |c| {
+                Client::select(c, "INBOX")?;
+                command(&mut c.session)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A message sent to oneself: read in Sent, unread in the Inbox. The row is unread, and
+    /// marking it read reaches the Inbox copy on the server.
+    #[test]
+    #[ignore]
+    fn live_a_message_sent_to_oneself_is_unread_until_read() {
+        let user = format!("self{}@example.org", std::process::id());
+        let c = client(&user);
+        let note = mail("<self@x>", "Note to self", "", "Hi");
+        put(&c, "INBOX", &note, false);
+        put(&c, "Sent", &note, true);
+        let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let row = rows.iter().find(|r| r.subject == "Note to self").unwrap();
+        assert!(row.unread);
+        c.change(&row.id, Change::MarkRead).unwrap();
+        let unseen = client(&user)
+            .with(false, |conn| {
+                conn.session.examine("INBOX")?;
+                Ok(conn.session.uid_search("UNSEEN")?.len())
+            })
+            .unwrap();
+        assert_eq!(unseen, 0, "the Inbox copy is still unread on the server");
+        assert!(!c.summary(&row.id, false).unwrap().unread);
+    }
+
+    /// A thread's messages say which are unread: by the \Seen flag of the copies that
+    /// arrived, so the user's own are unread only when sent to themselves.
+    #[test]
+    #[ignore]
+    fn live_a_threads_unread_messages_say_so() {
+        let user = format!("unread{}@example.org", std::process::id());
+        let c = client(&user);
+        put(&c, "INBOX", &mail("<u1@x>", "Plans", "", "First"), true);
+        let reply = "In-Reply-To: <u1@x>\r\nReferences: <u1@x>\r\n";
+        put(
+            &c,
+            "INBOX",
+            &mail("<u2@x>", "Re: Plans", reply, "Second"),
+            false,
+        );
+        put(
+            &c,
+            "Sent",
+            &mail("<u3@x>", "Re: Plans", reply, "Mine"),
+            false,
+        );
+        // Mail to oneself: read in Sent, unread in the Inbox.
+        let note = mail("<u4@x>", "Re: Plans", reply, "Note");
+        put(&c, "INBOX", &note, false);
+        put(&c, "Sent", &note, true);
+        let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let row = rows.iter().find(|r| r.subject.ends_with("Plans")).unwrap();
+        let unread: Vec<(String, bool)> = c
+            .thread(&row.id)
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.message_id, m.unread))
+            .collect();
+        assert_eq!(
+            unread,
+            [
+                ("<u1@x>".to_string(), false),
+                ("<u2@x>".to_string(), true),
+                ("<u3@x>".to_string(), false),
+                ("<u4@x>".to_string(), true)
+            ]
+        );
+    }
+
+    /// A server that keeps each message in one folder (as Zoho does), here Dovecot with the
+    /// kind set as if it had been seen: a label is a move, and back again to the inbox.
+    #[test]
+    #[ignore]
+    fn live_labels_on_a_one_folder_server_move() {
+        let user = format!("onefolder{}", std::process::id());
+        let c = client(&user);
+        put(
+            &c,
+            "INBOX",
+            "From: Ana <ana@example.com>\r\nTo: me@example.com\r\nSubject: Quote\r\nMessage-ID: <quote@example.com>\r\nDate: Mon, 1 Dec 2025 10:00:00 +0000\r\n\r\nHello\r\n",
+            false,
+        );
+        c.state.lock().unwrap().one_folder = true;
+        assert!(c.folders_only());
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let quote = inbox[0].id.clone();
+        let clients = c.create_label("Clients").unwrap();
+        let travel = c.create_label("Travel").unwrap();
+        let count = |folder: &str| {
+            c.with(false, |x| {
+                Ok(x.session.status(folder, "(MESSAGES)")?.exists)
+            })
+            .unwrap()
+        };
+
+        c.add_label(&quote, &clients.id).unwrap();
+        assert_eq!(
+            (count("INBOX"), count("Clients")),
+            (0, 1),
+            "moved, not copied"
+        );
+        let row = c.summary(&quote, false).unwrap();
+        assert!(row.labels.contains(&clients.id) && !row.labels.contains(&"INBOX".to_string()));
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert!(inbox.iter().all(|r| r.id != quote));
+
+        // Into another: out of the first.
+        c.add_label(&quote, &travel.id).unwrap();
+        assert_eq!((count("Clients"), count("Travel")), (0, 1));
+
+        // Out of it: back in the inbox, not in Archive.
+        c.remove_label(&quote, &travel.id).unwrap();
+        assert_eq!(
+            (count("INBOX"), count("Travel"), count("Archive")),
+            (1, 0, 0)
+        );
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert!(inbox.iter().any(|r| r.id == quote));
+    }
+
+    /// The same mail twice in the inbox (imported again, or delivered twice), on a server
+    /// that keeps each message in one folder: Trash takes both copies, and back again.
+    #[test]
+    #[ignore]
+    fn live_one_folder_trash_takes_every_copy() {
+        let user = format!("twice{}", std::process::id());
+        let c = client(&user);
+        let raw = mail("<twice@x>", "Renewal", "", "Hello");
+        put(&c, "INBOX", &raw, false);
+        put(&c, "INBOX", &raw, false);
+        c.state.lock().unwrap().one_folder = true;
+        let count = |folder: &str| {
+            c.with(false, |x| {
+                Ok(x.session.status(folder, "(MESSAGES)")?.exists)
+            })
+            .unwrap()
+        };
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let id = inbox[0].id.clone();
+
+        c.change(&id, Change::Trash).unwrap();
+        assert_eq!(
+            (count("INBOX"), count("Trash")),
+            (0, 2),
+            "a copy was left in the inbox"
+        );
+
+        c.change(&id, Change::Untrash).unwrap();
+        assert_eq!(
+            (count("INBOX"), count("Trash")),
+            (2, 0),
+            "a copy was left in Trash"
+        );
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert!(inbox.iter().any(|r| r.id == id));
+
+        // One copy already in Trash (left there before): Trash takes the other one too.
+        c.with(false, |x| {
+            x.selected = None;
+            x.session.select("INBOX")?;
+            x.session.mv("1", "Trash")?;
+            Ok(())
+        })
+        .unwrap();
+        c.sync_watched(true).unwrap();
+        c.change(&id, Change::Trash).unwrap();
+        assert_eq!((count("INBOX"), count("Trash")), (0, 2));
+    }
+
+    /// Hundreds of threads changed at once (`change_many`, `relabel_many`): every thread
+    /// ends where it should, in a few commands rather than a few for each thread, and a
+    /// thread that is not there fails alone.
+    #[test]
+    #[ignore]
+    fn live_hundreds_of_threads_change_at_once() {
+        const N: usize = 600;
+        let user = format!("many{}", std::process::id());
+        let c = client(&user);
+        for n in 0..N {
+            let raw = mail(
+                &format!("<many{n}@x>"),
+                &format!("Invoice {n}"),
+                "",
+                "Hello",
+            );
+            put(&c, "INBOX", &raw, n % 2 == 0);
+        }
+        c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let inbox = c
+            .with(true, |x| {
+                let inbox = c.folder(x, Role::Inbox)?.expect("an inbox");
+                c.sync_folder(x, &inbox)?;
+                while c.extend_folder(x, &inbox)? {}
+                Ok(inbox)
+            })
+            .unwrap();
+        let mut ids: Vec<String> = {
+            let state = c.state.lock().unwrap();
+            let threads: std::collections::BTreeSet<String> = state.folders[&inbox.name]
+                .messages
+                .values()
+                .map(|entry| entry.thread.clone())
+                .collect();
+            threads.into_iter().collect()
+        };
+        assert_eq!(ids.len(), N);
+        let all = N as u32;
+        let timed = |what: &str, started: Instant| {
+            let took = started.elapsed();
+            eprintln!("{what} {N} threads in {took:?}");
+            assert!(took < Duration::from_secs(30), "{what} took {took:?}");
+        };
+
+        // Done, with one thread that is not here among them: it alone fails.
+        ids.push("0123456789abcdef01234567".to_string());
+        let started = Instant::now();
+        let results = c.change_many(&ids, Change::Archive);
+        timed("archived", started);
+        assert!(results[..N].iter().all(Result::is_ok));
+        assert!(results[N].is_err());
+        ids.pop();
+        assert_eq!(held(&c, &["INBOX", "Archive"]), vec![0, all]);
+        let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert!(
+            rows.is_empty(),
+            "the inbox still lists {} threads",
+            rows.len()
+        );
+
+        // Back to the inbox, then moved to a folder.
+        let results = c.change_many(&ids, Change::Unarchive);
+        let failed: Vec<String> = results
+            .iter()
+            .filter_map(|r| r.as_ref().err().map(|e| format!("{e:#}")))
+            .collect();
+        assert!(
+            failed.is_empty(),
+            "{} failed: {:?}",
+            failed.len(),
+            failed.first()
+        );
+        assert_eq!(held(&c, &["INBOX", "Archive"]), vec![all, 0]);
+        let receipts = c.create_label("Receipts").unwrap();
+        let started = Instant::now();
+        let results = c.relabel_many(&ids, &[&receipts.id], &["INBOX"]);
+        timed("moved", started);
+        assert!(results.iter().all(Result::is_ok));
+        assert_eq!(held(&c, &["INBOX", "Receipts"]), vec![0, all]);
+
+        // A second label, kept with the first: copies, all held after the first.
+        let kept = c.create_label("Kept").unwrap();
+        let started = Instant::now();
+        let results = c.relabel_many(&ids, &[&kept.id], &[]);
+        timed("labelled", started);
+        assert!(results.iter().all(Result::is_ok));
+        assert_eq!(held(&c, &["Receipts", "Kept"]), vec![all, all]);
+
+        // Read, all of them.
+        assert!(
+            c.change_many(&ids, Change::MarkRead)
+                .iter()
+                .all(Result::is_ok)
+        );
+        let unseen = c
+            .with(false, |x| {
+                Ok(x.session.status("Receipts", "(UNSEEN)")?.unseen)
+            })
+            .unwrap();
+        assert_eq!(unseen, Some(0));
+
+        // Trash, and back where each was.
+        let started = Instant::now();
+        assert!(c.change_many(&ids, Change::Trash).iter().all(Result::is_ok));
+        timed("trashed", started);
+        assert_eq!(held(&c, &["Receipts", "Kept", "Trash"]), vec![0, 0, all]);
+        assert!(
+            c.change_many(&ids, Change::Untrash)
+                .iter()
+                .all(Result::is_ok)
+        );
+        assert_eq!(
+            held(&c, &["Receipts", "Kept", "Trash", "INBOX"]),
+            vec![all, all, 0, 0]
+        );
+    }
+
+    /// A folder whose UIDs don't follow its dates (mail moved or imported into it), paged
+    /// while its index grows a window at a time: every thread once, none twice, newest
+    /// first. Paging by offset repeated some rows and never listed others.
+    #[test]
+    #[ignore]
+    fn live_paging_lists_every_thread_once_when_uids_and_dates_disagree() {
+        const N: usize = 300;
+        let user = format!("order{}", std::process::id());
+        let c = client(&user);
+        for n in 0..N {
+            // Dates that go round every 28 messages while the UIDs only go up.
+            let date = format!(
+                "Mon, {:02} Nov 2026 {:02}:{:02}:00 +0000",
+                1 + n % 28,
+                10 + n % 12,
+                n % 60
+            );
+            let raw = format!(
+                "From: Ana <ana@example.com>\r\nTo: me@example.org\r\nSubject: Order {n}\r\n\
+                 Date: {date}\r\nMessage-ID: <order{n}@x>\r\n\r\nHello\r\n"
+            );
+            put(&c, "INBOX", &raw, false);
+        }
+        let mut token: Option<String> = None;
+        let mut seen: Vec<Summary> = Vec::new();
+        loop {
+            let (rows, next) = c
+                .threads_page(View::Inbox, None, 50, token.as_deref())
+                .unwrap();
+            seen.extend(rows);
+            match next {
+                Some(next) => token = Some(next),
+                None => break,
+            }
+        }
+        let ids: HashSet<&str> = seen.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids.len(), seen.len(), "a thread was listed twice");
+        // Every thread the folder has, once indexed whole.
+        c.with(false, |x| {
+            let inbox = c.folder(x, Role::Inbox)?.expect("an inbox");
+            while c.extend_folder(x, &inbox)? {}
+            Ok(())
+        })
+        .unwrap();
+        let all: HashSet<String> = c
+            .rows(
+                &[Folder {
+                    name: "INBOX".into(),
+                    role: Role::Inbox,
+                }],
+                false,
+            )
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        let missed = all.iter().filter(|id| !ids.contains(id.as_str())).count();
+        // What paging passed before the index found it comes through the feed instead.
+        let (_, changed) = {
+            let state = c.state.lock().unwrap();
+            let fed: HashSet<String> = state.log.iter().map(|(_, id, _)| id.clone()).collect();
+            let unfed = all
+                .iter()
+                .filter(|id| !ids.contains(id.as_str()) && !fed.contains(*id))
+                .count();
+            (missed, unfed)
+        };
+        assert_eq!(changed, 0, "a thread neither listed nor in the feed");
+        eprintln!(
+            "listed {} of {} threads; {missed} came through the feed",
+            ids.len(),
+            all.len()
+        );
+    }
+
+    /// An old conversation, as desktop#476 had it: seven messages received in October 2022,
+    /// kept in a folder of their own ("Old", 120 messages from 2022), and the nine replies
+    /// sent then, the first messages of Sent, under 150 sent since. Sent's newest `FIRST`
+    /// leave the replies out. A few messages in the inbox. The conversation's thread id.
+    fn old_conversation(c: &Client) -> String {
+        let me = "me@example.org";
+        let message = |from: &str, id: &str, refs: &str, subject: &str, date: &str| {
+            format!(
+                "From: {from}\r\nTo: other@example.com\r\nSubject: {subject}\r\n\
+                 Date: {date}\r\nMessage-ID: {id}\r\n{refs}\
+                 MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nHi\r\n"
+            )
+        };
+        c.create_label("Old").unwrap();
+        for n in 0..113 {
+            let date = format!(
+                "{:02} {} 2022 09:00:00 +0000",
+                1 + n % 28,
+                ["Jan", "Mar", "May", "Jul"][n / 29]
+            );
+            put(
+                c,
+                "Old",
+                &message(
+                    "Bo <bo@example.com>",
+                    &format!("<filler{n}@x>"),
+                    "",
+                    &format!("Filler {n}"),
+                    &date,
+                ),
+                true,
+            );
+        }
+        for k in 0..7 {
+            let (id, refs) = if k == 0 {
+                ("<root@x>".to_string(), String::new())
+            } else {
+                (
+                    format!("<old{k}@x>"),
+                    format!(
+                        "In-Reply-To: <reply{}@x>\r\nReferences: <root@x> <reply{}@x>\r\n",
+                        k - 1,
+                        k - 1
+                    ),
+                )
+            };
+            let date = format!("{:02} Oct 2022 10:00:00 +0000", 1 + 2 * k);
+            put(
+                c,
+                "Old",
+                &message("Ana <ana@example.com>", &id, &refs, "Plans", &date),
+                true,
+            );
+        }
+        for k in 0..9 {
+            let parent = if k == 0 {
+                "<root@x>".to_string()
+            } else {
+                format!("<old{}@x>", k.min(6))
+            };
+            let refs = format!("In-Reply-To: {parent}\r\nReferences: <root@x> {parent}\r\n");
+            let date = format!("{:02} Oct 2022 12:00:00 +0000", 2 + 2 * k);
+            put(
+                c,
+                "Sent",
+                &message(me, &format!("<reply{k}@x>"), &refs, "Re: Plans", &date),
+                true,
+            );
+        }
+        for n in 0..150 {
+            let date = format!("{:02} Nov 2026 {:02}:00:00 +0000", 1 + n / 6, 8 + n % 6);
+            put(
+                c,
+                "Sent",
+                &message(me, &format!("<note{n}@x>"), "", &format!("Note {n}"), &date),
+                true,
+            );
+        }
+        for n in 0..3 {
+            let date = format!("{:02} Dec 2026 10:00:00 +0000", 1 + n);
+            put(
+                c,
+                "INBOX",
+                &message(
+                    "Cy <cy@example.com>",
+                    &format!("<new{n}@x>"),
+                    "",
+                    &format!("New {n}"),
+                    &date,
+                ),
+                true,
+            );
+        }
+        thread_id("<root@x>")
+    }
+
+    /// desktop#476: an old conversation opened shows your replies, older than Sent is
+    /// indexed back to, and its row counts them; they stay through the next looks at Sent.
+    #[test]
+    #[ignore]
+    fn live_an_old_conversation_has_your_replies_sent_long_ago() {
+        let user = format!("old{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        let id = old_conversation(&c);
+        let (rows, _) = c.threads_page(View::AllMail, None, 30, None).unwrap();
+        assert!(rows.iter().all(|r| r.timestamp_ms > 1_700_000_000_000));
+        let sent_oldest = || c.state.lock().unwrap().folders["Sent"].oldest;
+        let before = sent_oldest();
+        assert!(before > 9, "Sent is not indexed back to the replies");
+        assert_eq!(c.summary(&id, false).unwrap().message_count, 7);
+        let seq = c.state.lock().unwrap().seq;
+
+        let messages = c.thread(&id).unwrap();
+        assert_eq!(messages.len(), 16);
+        assert_eq!(messages.iter().filter(|m| m.own_copy).count(), 9);
+        // Found by the search alone: Sent is indexed back no further.
+        assert_eq!(sent_oldest(), before);
+        assert_eq!(c.summary(&id, false).unwrap().message_count, 16);
+        let fed = c
+            .state
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .any(|(at, thread, _)| *at > seq && *thread == id);
+        assert!(fed, "the thread's row is told of its replies");
+        // Opened again: nothing found twice.
+        assert_eq!(c.thread(&id).unwrap().len(), 16);
+
+        // Sent changes elsewhere (a reply starred, a newer message deleted): the replies
+        // found are looked at with the rest, and not taken for gone.
+        let other = client(&user);
+        other
+            .with(false, |x| {
+                Client::select(x, "Sent")?;
+                x.session.uid_store("1", "+FLAGS (\\Flagged)")?;
+                x.session.uid_store("100", "+FLAGS (\\Deleted)")?;
+                x.session.expunge()?;
+                Ok(())
+            })
+            .unwrap();
+        c.with(false, |x| {
+            let sent = c.folder(x, Role::Sent)?.expect("Sent");
+            c.sync_folder(x, &sent)
+        })
+        .unwrap();
+        let summary = c.summary(&id, false).unwrap();
+        assert_eq!(summary.message_count, 16);
+        assert!(summary.starred);
+        assert!(
+            !c.state.lock().unwrap().folders["Sent"]
+                .messages
+                .contains_key(&100)
+        );
+    }
+
+    /// A reply search the server refuses (here Sent is a folder it does not have, as
+    /// when one goes after it was indexed: Dovecot makes its own Sent again) is passed
+    /// over: the conversation opens with what the index has, and is not searched again.
+    #[test]
+    #[ignore]
+    fn live_an_old_conversation_opens_when_its_reply_search_fails() {
+        let user = format!("old{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        let id = old_conversation(&c);
+        c.threads_page(View::AllMail, None, 30, None).unwrap();
+        {
+            let mut folders = c.folders.lock().unwrap();
+            let sent = folders
+                .iter_mut()
+                .flatten()
+                .find(|f| f.role == Role::Sent)
+                .expect("Sent");
+            sent.name = "Gone".into();
+            let mut state = c.state.lock().unwrap();
+            let known = state.folders["Sent"].clone();
+            state.folders.insert("Gone".into(), known);
+        }
+        assert_eq!(c.thread(&id).unwrap().len(), 7);
+        // Refused: not asked again while the index stays.
+        let made = c.replies_searched.lock().unwrap().made.len();
+        assert_eq!(made, 1);
+        assert_eq!(c.thread(&id).unwrap().len(), 7);
+    }
+
+    /// A reply search cut short by the connection (a timeout, here the socket shut under
+    /// it) leaves no reply half read: the connection is opened again, the conversation
+    /// opens with what the index has, and the search is made at the next open.
+    #[test]
+    #[ignore]
+    fn live_an_old_conversation_opens_when_its_connection_breaks_mid_search() {
+        let user = format!("old{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        let id = old_conversation(&c);
+        c.threads_page(View::AllMail, None, 30, None).unwrap();
+        // Sent and Drafts indexed, so the search is the first command after the break.
+        c.with(false, |x| {
+            let replies = first_folders(&[], &c.folders(x)?);
+            c.ensure_indexed(x, &replies)
+        })
+        .unwrap();
+        c.connection
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|x| x.socket.as_ref())
+            .expect("a socket")
+            .shutdown(Shutdown::Both)
+            .unwrap();
+        assert_eq!(c.thread(&id).unwrap().len(), 7);
+        assert!(c.replies_searched.lock().unwrap().made.is_empty());
+        // The next open, on the connection opened again, finds them.
+        assert_eq!(c.thread(&id).unwrap().len(), 16);
+    }
+
+    /// desktop#476: All Mail, paged to its end, never passes what Sent is indexed back to,
+    /// though an archive is indexed further: every thread once, newest first, and the old
+    /// conversation listed with your replies. And the fill keeps it so.
+    #[test]
+    #[ignore]
+    fn live_all_mail_pages_wait_for_sent_and_keep_an_old_conversations_replies() {
+        use crate::mailstore::{MailStore, Step, backfill_step};
+        let user = format!("old{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        let id = old_conversation(&c);
+        let mut token: Option<String> = None;
+        let mut seen: Vec<Summary> = Vec::new();
+        loop {
+            let (rows, next) = c
+                .threads_page(View::AllMail, None, 50, token.as_deref())
+                .unwrap();
+            seen.extend(rows);
+            match next {
+                Some(next) => token = Some(next),
+                None => break,
+            }
+        }
+        let ids: HashSet<&str> = seen.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids.len(), seen.len(), "a thread was listed twice");
+        // 113 + 1 in Old, 150 sent, 3 received.
+        assert_eq!(seen.len(), 267);
+        assert!(seen.windows(2).all(|w| row_key(&w[0]) > row_key(&w[1])));
+        let row = seen.iter().find(|r| r.id == id).expect("listed");
+        assert_eq!(row.message_count, 16);
+
+        // The fill, from the start, on another device.
+        let c = client(&user);
+        let db = MailStore::temp();
+        db.set_window(crate::mailstore::Window::Everything).unwrap();
+        let mut steps = 0;
+        while backfill_step(&c, &db).unwrap() == Step::More {
+            steps += 1;
+            assert!(steps < 200);
+        }
+        let row = db.thread(&id).unwrap().expect("kept");
+        assert_eq!(row.message_count, 16);
+        std::fs::remove_file(db.path()).ok();
+    }
+
+    /// How many messages each folder holds, by name.
+    fn held(c: &Client, folders: &[&str]) -> Vec<u32> {
+        folders
+            .iter()
+            .map(|folder| {
+                c.with(false, |x| {
+                    Ok(x.session.status(folder, "(MESSAGES)")?.exists)
+                })
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// A thread with a message in the inbox and a label, the user's reply in Sent and a
+    /// draft: Trash and Spam take every message, the user's own too, as Gmail and JMAP do,
+    /// and Restore and Not spam put each back where it was. And a message sent to oneself
+    /// (in the inbox and Sent) goes to Trash whole, and back to both.
+    #[test]
+    #[ignore]
+    fn live_trash_and_spam_take_the_users_own_messages() {
+        for one_folder in [false, true] {
+            let user = format!("own{}{}", std::process::id(), u8::from(one_folder));
+            let me = format!("{user}@example.org");
+            let c = client(&user);
+            put(&c, "INBOX", &mail("<a@x>", "Plans", "", "Shall we?"), false);
+            let reply = format!(
+                "From: {me}\r\nTo: ana@example.com\r\nSubject: Re: Plans\r\n\
+                 Date: Mon, 23 Nov 2026 11:00:00 +0000\r\nMessage-ID: <r@x>\r\n\
+                 In-Reply-To: <a@x>\r\nReferences: <a@x>\r\n\r\nYes\r\n"
+            );
+            put(&c, "Sent", &reply, true);
+            let draft = format!(
+                "From: {me}\r\nTo: ana@example.com\r\nSubject: Re: Plans\r\n\
+                 Date: Mon, 23 Nov 2026 12:00:00 +0000\r\nMessage-ID: <d@x>\r\n\
+                 In-Reply-To: <a@x>\r\nReferences: <a@x>\r\n\r\nAnd\r\n"
+            );
+            put(&c, "Drafts", &draft, true);
+            let note = format!(
+                "From: {me}\r\nTo: {me}\r\nSubject: Note\r\n\
+                 Date: Mon, 23 Nov 2026 13:00:00 +0000\r\nMessage-ID: <n@x>\r\n\r\nMilk\r\n"
+            );
+            put(&c, "INBOX", &note, false);
+            put(&c, "Sent", &note, true);
+            c.sync_watched(true).unwrap();
+            let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+            let id = |subject: &str| {
+                inbox
+                    .iter()
+                    .find(|r| r.subject == subject)
+                    .unwrap()
+                    .id
+                    .clone()
+            };
+            let (plans, note) = (id("Plans"), id("Note"));
+            let folders = ["INBOX", "Work", "Sent", "Drafts", "Trash", "Junk"];
+            let work = c.create_label("Work").unwrap();
+            if one_folder {
+                // A label is a move there: the message is in Work only, not the inbox.
+                c.state.lock().unwrap().one_folder = true;
+            }
+            c.add_label(&plans, &work.id).unwrap();
+            let start = held(&c, &folders);
+            assert_eq!(start[2..], [2, 1, 0, 0]);
+
+            for (away, back, bin) in [
+                (Change::Trash, Change::Untrash, 4),
+                (Change::Spam, Change::NotSpam, 5),
+            ] {
+                c.change(&plans, away).unwrap();
+                // Only the note is left, in the inbox and Sent.
+                let mut there = vec![1, 0, 1, 0, 0, 0];
+                there[bin] = 3;
+                assert_eq!(
+                    held(&c, &folders),
+                    there,
+                    "{away:?} left a message behind (one folder: {one_folder})"
+                );
+                c.change(&plans, back).unwrap();
+                assert_eq!(
+                    held(&c, &folders),
+                    start,
+                    "{back:?} did not put each back (one folder: {one_folder})"
+                );
+            }
+
+            c.change(&note, Change::Trash).unwrap();
+            let after = held(&c, &folders);
+            assert_eq!(
+                (after[0], after[2], after[4]),
+                // One copy in Trash, or both where each message is in one folder.
+                (start[0] - 1, 1, if one_folder { 2 } else { 1 }),
+                "the note stayed in the inbox or Sent (one folder: {one_folder})"
+            );
+            c.change(&note, Change::Untrash).unwrap();
+            assert_eq!(
+                held(&c, &folders),
+                start,
+                "the note did not come back whole"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn live_blocked_senders() {
+        use crate::blocking;
+        let user = format!("b{}@example.org", std::process::id());
+        let c = client(&user);
+        let from = |who: &str, id: &str, subject: &str| {
+            format!(
+                "From: {who}\r\nTo: me@example.org\r\nSubject: {subject}\r\n\
+                 Date: Mon, 23 Nov 2026 10:00:00 +0000\r\nMessage-ID: {id}\r\n\
+                 MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nHi\r\n"
+            )
+        };
+        // Spark's Blocked folder, with one sender in it already.
+        let label = c.create_label("Blocked").unwrap();
+        put(
+            &c,
+            &label.name,
+            &from("Old Ads <old@ads.example>", "<b0@x>", "Old"),
+            true,
+        );
+        put(
+            &c,
+            "INBOX",
+            &from("Old Ads <OLD@ads.example>", "<b1@x>", "Left"),
+            false,
+        );
+        put(
+            &c,
+            "INBOX",
+            &from("Ana <ana@example.com>", "<b2@x>", "Lunch"),
+            false,
+        );
+        let store = crate::store::Store::temp();
+
+        // The first look learns the sender and moves what it left in the inbox.
+        assert_eq!(blocking::sweep(&c, &store), 1);
+        assert_eq!(blocking::load(&store).senders, ["old@ads.example"]);
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].subject, "Lunch");
+        let (blocked, _) = c
+            .threads_page(View::Label(0), Some(&label.id), 30, None)
+            .unwrap();
+        assert!(blocked.iter().any(|t| t.subject == "Left" && !t.unread));
+
+        // New mail: a blocked sender's is moved and not given back to notify about.
+        assert!(blocking::set(&store, "Spam@Ads.example", true).unwrap());
+        let (_, start) = c.profile().unwrap();
+        put(
+            &c,
+            "INBOX",
+            &from("Spam <spam@ads.example>", "<b3@x>", "Sale"),
+            false,
+        );
+        put(
+            &c,
+            "INBOX",
+            &from("Ana <ana@example.com>", "<b4@x>", "Dinner"),
+            false,
+        );
+        let fresh = c.history(&start).unwrap().new_unread_inbox;
+        assert_eq!(fresh.len(), 2);
+        let kept = blocking::screen(&c, &store, fresh);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(c.summary(&kept[0], false).unwrap().subject, "Dinner");
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert!(!inbox.iter().any(|t| t.subject == "Sale"));
+
+        // Unblocked: their mail stays in the inbox again.
+        assert!(blocking::set(&store, "spam@ads.example", false).unwrap());
+        let (_, start) = c.profile().unwrap();
+        put(
+            &c,
+            "INBOX",
+            &from("Spam <spam@ads.example>", "<b5@x>", "Again"),
+            false,
+        );
+        let fresh = c.history(&start).unwrap().new_unread_inbox;
+        assert_eq!(blocking::screen(&c, &store, fresh).len(), 1);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_changes_elsewhere_by_condstore_and_idle() {
+        let user = format!("c{}@example.org", std::process::id());
+        let c = client(&user);
+        let other = client(&user);
+        for (n, subject) in ["Lunch", "Report", "Party"].iter().enumerate() {
+            put(
+                &other,
+                "INBOX",
+                &mail(&format!("<c{n}@x>"), subject, "", "Hi"),
+                false,
+            );
+        }
+        let (_, start) = c.profile().unwrap();
+        let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert_eq!(rows.len(), 3);
+        let id = |subject: &str| {
+            rows.iter()
+                .find(|r| r.subject == subject)
+                .unwrap()
+                .id
+                .clone()
+        };
+        let at = c.history(&start).unwrap().latest;
+        {
+            let state = c.state.lock().unwrap();
+            let inbox = &state.folders["INBOX"];
+            assert!(inbox.mod_seq.is_some(), "Dovecot has CONDSTORE");
+            assert_eq!(inbox.exists, Some(3));
+        }
+
+        // Nothing moved: the feed stays where it is.
+        assert_eq!(c.history(&at).unwrap().latest, at);
+
+        // Read elsewhere: found by CHANGEDSINCE.
+        let uid_of = |subject: &str| {
+            let state = c.state.lock().unwrap();
+            let thread = id(subject);
+            *state.folders["INBOX"]
+                .messages
+                .iter()
+                .find(|(_, e)| e.thread == thread)
+                .unwrap()
+                .0
+        };
+        let lunch = uid_of("Lunch");
+        elsewhere(&other, |s| {
+            s.uid_store(lunch.to_string(), "+FLAGS.SILENT (\\Seen)")
+                .map(drop)
+        });
+        let changes = c.history(&at).unwrap();
+        assert_eq!(changes.threads, vec![id("Lunch")]);
+        assert!(!c.summary(&id("Lunch"), false).unwrap().unread);
+        let at = changes.latest;
+
+        // Deleted elsewhere: noticed by the count, found by UID SEARCH.
+        let report = uid_of("Report");
+        elsewhere(&other, |s| {
+            s.uid_store(report.to_string(), "+FLAGS.SILENT (\\Deleted)")?;
+            s.uid_expunge(report.to_string()).map(drop)
+        });
+        let changes = c.history(&at).unwrap();
+        assert_eq!(changes.threads, vec![id("Report")]);
+        let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert_eq!(rows.len(), 2);
+        let at = changes.latest;
+
+        // New mail elsewhere wakes a wait at once (IDLE), well before it would time out.
+        // The first wait starts the IDLE thread; nothing has changed for it to see.
+        assert!(!c.wait_for_change(Duration::from_secs(3)));
+        let began = Instant::now();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            put(&other, "INBOX", &mail("<c9@x>", "News", "", "Fresh"), false);
+        });
+        assert!(c.wait_for_change(Duration::from_secs(30)));
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            began.elapsed()
+        );
+        sender.join().unwrap();
+        let changes = c.history(&at).unwrap();
+        assert_eq!(changes.new_unread_inbox.len(), 1);
+        // Looking does not wake it again.
+        assert!(!c.wait_for_change(Duration::from_secs(3)));
+
+        // While IDLE listens and has heard nothing, a look opens no folder: only the NOOP
+        // that reads the tag is sent between the two.
+        let at = changes.latest;
+        let before = c.with(false, tag).unwrap();
+        assert_eq!(c.history(&at).unwrap().latest, at);
+        let after = c.with(false, tag).unwrap();
+        assert_eq!(after - before, 1, "the look sent commands");
+
+        // The client gone, the thread ends (and lets go of what it shared).
+        let watch = c.watch.clone();
+        drop(c);
+        let began = Instant::now();
+        while Arc::strong_count(&watch) > 1 && began.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(Arc::strong_count(&watch), 1, "the IDLE thread stopped");
+    }
+
+    /// The tag of a NOOP on this connection: the commands it has sent, the NOOP with them.
+    fn tag(c: &mut Connection) -> Result<u32> {
+        let (data, done) = c.session.run("NOOP")?;
+        let line = String::from_utf8_lossy(&data[done..]).to_string();
+        line.split_whitespace()
+            .next()
+            .and_then(|t| t.trim_start_matches('a').parse().ok())
+            .ok_or_else(|| anyhow!("no tag in {line:?}"))
+    }
+
+    /// The commands a client's connections have sent (its spare ones' sign-ins with them),
+    /// and how many connections it has: each asking NOOP is counted by the next look.
+    fn commands_sent(client: &Client) -> (u32, u32) {
+        let main = client.with(false, |c| Ok(tag(c)? - 1)).unwrap();
+        let mut spares = client.spares.lock().unwrap();
+        let sent: u32 = spares.iter_mut().map(|(c, _)| tag(c).unwrap() - 1).sum();
+        (main + sent, 1 + spares.len() as u32)
+    }
+
+    /// The commands sent since `before`, a look of `commands_sent`.
+    fn commands_since(client: &Client, before: (u32, u32)) -> u32 {
+        commands_sent(client).0 - before.0 - before.1
+    }
+
+    /// The IMAP commands one search costs, with the index warm and cold: a SELECT and a
+    /// SEARCH for each folder searched that has mail, and a FETCH only for what is new.
+    /// Search words on a real server: where to look (`in:`), what to leave out, either of
+    /// two, a phrase, flags and dates, each finding what it says.
+    #[test]
+    #[ignore]
+    fn live_search_words_find_what_they_say() {
+        let user = format!("w{}@example.org", std::process::id());
+        let c = client(&user);
+        c.with(false, |c| {
+            c.session.create("Work")?;
+            c.session.create("Work/Clients")?;
+            // More folders than the rows ever look in (`capped`): a search still looks.
+            for n in 0..MAX_LABEL_FOLDERS + 10 {
+                c.session.create(format!("Pile {n:02}"))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let last = format!("Pile {:02}", MAX_LABEL_FOLDERS + 9);
+        put(&c, &last, &mail("<w5@x>", "Needle", "", "Found it."), true);
+        let from_ben = |m: String| m.replace("Ana <ana@example.com>", "Ben <ben@example.com>");
+        put(
+            &c,
+            "INBOX",
+            &mail("<w1@x>", "Invoice March", "", "Please pay the big invoice."),
+            false,
+        );
+        put(
+            &c,
+            "INBOX",
+            &from_ben(mail("<w2@x>", "Lunch", "", "A big lunch.")),
+            true,
+        );
+        put(
+            &c,
+            "Work/Clients",
+            &mail("<w3@x>", "Contract", "", "Invoice attached."),
+            true,
+        );
+        put(
+            &c,
+            "Trash",
+            &mail("<w4@x>", "Old invoice", "", "Gone."),
+            true,
+        );
+        let found = |query: &str| {
+            let (rows, _) = c.threads_page(View::Search, Some(query), 20, None).unwrap();
+            let mut subjects: Vec<String> = rows.into_iter().map(|r| r.subject).collect();
+            subjects.sort();
+            subjects
+        };
+        assert_eq!(found("needle"), ["Needle"]);
+        // Only the folder with a match was indexed for it.
+        let indexed = |name: &str| c.state.lock().unwrap().folders.contains_key(name);
+        assert!(indexed(&last), "the folder with a match");
+        assert!(!indexed("Pile 00"), "a folder without one");
+        // And what it found opens.
+        let (rows, _) = c
+            .threads_page(View::Search, Some("needle"), 20, None)
+            .unwrap();
+        assert_eq!(c.thread(&rows[0].id).unwrap()[0].message_id, "<w5@x>");
+        assert_eq!(found("invoice"), ["Contract", "Invoice March"]);
+        assert_eq!(found("in:\"work/clients\" invoice"), ["Contract"]);
+        assert_eq!(found("in:inbox"), ["Invoice March", "Lunch"]);
+        assert_eq!(found("big -from:ana"), ["Lunch"]);
+        assert_eq!(found("\"big invoice\""), ["Invoice March"]);
+        assert_eq!(found("from:ana OR from:ben subject:lunch"), ["Lunch"]);
+        assert_eq!(found("is:unread"), ["Invoice March"]);
+        assert_eq!(found("in:trash invoice"), ["Old invoice"]);
+        assert_eq!(
+            found("in:anywhere invoice"),
+            ["Contract", "Invoice March", "Old invoice"]
+        );
+        assert_eq!(found("invoice -in:inbox"), ["Contract"]);
+        assert!(found("in:nowhere").is_empty());
+        assert!(found("before:2020 invoice").is_empty());
+        assert_eq!(found("after:2020 in:inbox"), ["Invoice March", "Lunch"]);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_search_round_trips() {
+        let user = format!("s{}@example.org", std::process::id());
+        let c = client(&user);
+        c.with(false, |c| {
+            c.session.create("Work")?;
+            c.session.create("Empty")?;
+            Ok(())
+        })
+        .unwrap();
+        put(
+            &c,
+            "INBOX",
+            &mail("<b1@x>", "Budget", "", "The budget."),
+            true,
+        );
+        put(&c, "INBOX", &mail("<b2@x>", "Lunch", "", "Nothing."), true);
+        put(
+            &c,
+            "Work",
+            &mail("<b3@x>", "Plan", "", "A budget plan."),
+            true,
+        );
+        put(
+            &c,
+            "Sent",
+            &mail(
+                "<b4@x>",
+                "Re: Budget",
+                "In-Reply-To: <b1@x>\r\nReferences: <b1@x>\r\n",
+                "Fine.",
+            ),
+            true,
+        );
+        put(
+            &c,
+            "Archive",
+            &mail("<b5@x>", "Old", "", "Old budget."),
+            true,
+        );
+
+        // Cold: the folders are indexed first.
+        let before = commands_sent(&c);
+        let began = Instant::now();
+        let (found, _) = c
+            .threads_page(View::Search, Some("budget"), 10, None)
+            .unwrap();
+        let cold = commands_since(&c, before);
+        let cold_took = began.elapsed();
+        let mut subjects: Vec<_> = found.iter().map(|r| r.subject.clone()).collect();
+        subjects.sort();
+        assert_eq!(subjects, ["Old", "Plan", "Re: Budget"]);
+
+        // Warm: the same search again.
+        let before = commands_sent(&c);
+        let began = Instant::now();
+        let (again, _) = c
+            .threads_page(View::Search, Some("budget"), 10, None)
+            .unwrap();
+        let warm = commands_since(&c, before);
+        let warm_took = began.elapsed();
+        let ids = |rows: &[Summary]| {
+            let mut ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&again), ids(&found));
+
+        // A message the index has not seen: fetched once, in the search.
+        put(&c, "Work", &mail("<b6@x>", "New", "", "New budget."), true);
+        let before = commands_sent(&c);
+        let (fresh, _) = c
+            .threads_page(View::Search, Some("budget"), 10, None)
+            .unwrap();
+        let new = commands_since(&c, before);
+        assert_eq!(fresh.len(), 4);
+        // Four folders with mail (INBOX, Sent, Archive, Work): a SELECT and a SEARCH each;
+        // Empty only its SELECT. The new message is one FETCH more.
+        assert_eq!(warm, 9);
+        assert_eq!(new, warm + 1);
+
+        // The count right after the search: every matching message (two of them in one
+        // thread), from what the search found, with no command sent.
+        let before = commands_sent(&c);
+        let count = c.search_count("budget").unwrap();
+        assert_eq!(
+            count,
+            Some(SearchCount {
+                results: 5,
+                exact: false
+            })
+        );
+        assert_eq!(commands_since(&c, before), 0);
+        // Another search's count is counted: a SELECT and a SEARCH for each folder with
+        // mail, as the search, and no FETCH. Asked again, it is kept.
+        let before = commands_sent(&c);
+        assert_eq!(
+            c.search_count("plan").unwrap(),
+            Some(SearchCount {
+                results: 1,
+                exact: false
+            })
+        );
+        assert_eq!(commands_since(&c, before), warm);
+        let before = commands_sent(&c);
+        c.search_count("plan").unwrap();
+        assert_eq!(commands_since(&c, before), 0);
+        // Nothing IMAP can search for, or nothing at all: none, exactly, with no command.
+        let before = commands_sent(&c);
+        assert_eq!(
+            c.search_count("category:work").unwrap(),
+            Some(SearchCount::NONE)
+        );
+        assert_eq!(c.search_count("  ").unwrap(), Some(SearchCount::NONE));
+        assert_eq!(commands_since(&c, before), 0);
+
+        // Spare connections the server has ended: their folders are searched on the
+        // account's own, with the same result, and the next search opens new ones.
+        for (spare, _) in c.spares.lock().unwrap().iter_mut() {
+            spare.session.logout().unwrap();
+        }
+        let (after, _) = c
+            .threads_page(View::Search, Some("budget"), 10, None)
+            .unwrap();
+        assert_eq!(ids(&after), ids(&fresh));
+        assert!(c.spares.lock().unwrap().is_empty());
+        let (later, _) = c
+            .threads_page(View::Search, Some("budget"), 10, None)
+            .unwrap();
+        assert_eq!(ids(&later), ids(&fresh));
+        assert_eq!(c.spares.lock().unwrap().len(), SEARCH_CONNECTIONS - 1);
+        eprintln!(
+            "search commands: cold {cold} ({cold_took:?}), warm {warm} ({warm_took:?}), one new {new}"
+        );
+    }
+}
