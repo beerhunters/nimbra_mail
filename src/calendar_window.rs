@@ -24,6 +24,7 @@ pub struct CalendarWindow {
     events: Vec<CalendarItem>,
     loading: bool,
     access: Access,
+    last_gen: u64,
     on_close: Option<Box<dyn Fn(&mut Window, &mut gpui::App) + 'static>>,
 }
 
@@ -35,15 +36,37 @@ impl CalendarWindow {
         let today = Local::now().date_naive();
         let month = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
         let access = calendar_macos::access();
+        calendar_macos::start_observing_changes();
         let mut this = Self {
             selected: today,
             month,
             events: Vec::new(),
             loading: false,
             access,
+            last_gen: calendar_macos::change_generation(),
             on_close: Some(Box::new(on_close)),
         };
         this.reload(cx);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let generation = calendar_macos::change_generation();
+                let keep = this
+                    .update(cx, |this, cx| {
+                        if generation != this.last_gen {
+                            this.last_gen = generation;
+                            this.reload(cx);
+                        }
+                    })
+                    .is_ok();
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
         this
     }
 
@@ -53,12 +76,14 @@ impl CalendarWindow {
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.access = calendar_macos::access();
+        self.last_gen = calendar_macos::change_generation();
         if self.access != Access::Authorized {
             self.events.clear();
             self.loading = false;
             cx.notify();
             return;
         }
+        calendar_macos::start_observing_changes();
         let first = self.month;
         let last = next_month(first) - Duration::days(1);
         let start_ts = day_start_ts(first);
@@ -187,44 +212,60 @@ impl CalendarWindow {
                 })
         });
 
+        let accent = ev
+            .color
+            .as_deref()
+            .and_then(crate::theme::hex_color)
+            .unwrap_or(t.violet);
+
         div()
             .w_full()
             .rounded(px(10.))
             .bg(t.raised)
             .border_1()
-            .border_color(if active { t.violet } else { t.border })
-            .px(px(12.))
+            .border_color(if active { accent } else { t.border })
+            .px(px(11.))
             .py(px(9.))
             .flex()
-            .flex_col()
-            .gap(px(2.))
+            .flex_row()
+            .items_stretch()
+            .gap(px(10.))
+            .child(div().w(px(3.)).flex_none().rounded(px(2.)).bg(accent))
             .child(
                 div()
-                    .text_size(px(11.5))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(if active { t.violet } else { t.text3 })
-                    .child(time_text),
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if active { accent } else { t.text3 })
+                            .child(time_text),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(t.text)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(title),
+                    )
+                    .children(subtitle.map(|sub| {
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.text3)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(sub)
+                    }))
+                    .children(join_btn),
             )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(t.text)
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(title),
-            )
-            .children(subtitle.map(|sub| {
-                div()
-                    .text_size(px(11.5))
-                    .text_color(t.text3)
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(sub)
-            }))
-            .children(join_btn)
             .into_any_element()
     }
 

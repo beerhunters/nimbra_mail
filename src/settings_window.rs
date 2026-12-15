@@ -4907,6 +4907,7 @@ impl SettingsWindow {
                             entry.set_color(color);
                         }
                     });
+                    cx.notify();
                 }))
             })
         };

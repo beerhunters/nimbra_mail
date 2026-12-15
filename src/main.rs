@@ -109,7 +109,7 @@ use app::{
     MenuShortcuts, MenuSnooze, MenuStar, MenuToggleList, MenuToggleOriginal, MenuToggleSidebar,
     MenuToggleTheme, MenuTrash, MenuUndo, Minimize, Nimbra, OpenSettings, OpenSidebarRow, Print,
     PrintMessage, Quit, ReleaseNotes, Reload, ReportProblem, ShowAll, TextBigger, TextDefault,
-    TextSmaller, ToggleList, ToggleTheme, UseDarkAppearance, UseLightAppearance,
+    TextSmaller, ToggleCalendar, ToggleList, ToggleTheme, UseDarkAppearance, UseLightAppearance,
     UseSystemAppearance, ZoomIn, ZoomOut,
 };
 
@@ -322,6 +322,7 @@ pub fn fixed_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("alt-cmd-h", HideOthers, None),
         KeyBinding::new("alt-shift-cmd-i", ReportProblem, None),
+        KeyBinding::new("shift-cmd-c", ToggleCalendar, None),
         // Walking the window: ← to the sidebar (a shortcut of the table), → back with what
         // is under the cursor.
         KeyBinding::new(
@@ -390,6 +391,7 @@ fn fixed_name(action: &str) -> SharedString {
         "OpenSidebarRow" => t!("shortcuts-fixed-open-sidebar-row"),
         "GoNumber" => t!("shortcuts-fixed-go-number"),
         "HideWindow" => t!("shortcuts-fixed-hide-window"),
+        "ToggleCalendar" => "Календарь".into(),
         _ => t!("shortcuts-fixed-other"),
     }
 }

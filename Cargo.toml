@@ -143,6 +143,11 @@ winresource = "0.1"
 [features]
 vendored-openssl = ["libsqlite3-sys/bundled-sqlcipher-vendored-openssl"]
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 wry = "0.58"
 

@@ -1928,6 +1928,64 @@ impl Nimbra {
             .children(update)
             .children(updated)
             .children(downloading)
+            .children(crate::meeting_alert::next_upcoming_meeting().map(|ev| {
+                let hover = t.hover;
+                let now = chrono::Local::now().timestamp();
+                let diff = ev.start_ts - now;
+                let when: SharedString = if diff <= 30 {
+                    format!("Сейчас · {}", ev.link.provider.label()).into()
+                } else {
+                    let mins = (diff + 30) / 60;
+                    format!("Через {mins} мин · {}", ev.link.provider.label()).into()
+                };
+                let title: SharedString = ev.title.clone().into();
+                let url = ev.link.url.clone();
+                div()
+                    .id("sidebar-next-meeting")
+                    .mb(dp(6.))
+                    .px(dp(9.))
+                    .py(dp(7.))
+                    .rounded(dp(9.))
+                    .bg(t.raised)
+                    .border_1()
+                    .border_color(t.violet.opacity(0.45))
+                    .hover(move |s| s.bg(hover))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(dp(2.))
+                    .tooltip(tip(t.dark, format!("Подключиться: {}", ev.title), ""))
+                    .on_click(move |_, _, _| {
+                        crate::calendar_macos::open_meeting_url(&url);
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(dp(5.))
+                            .child(div().size(dp(6.)).rounded_full().bg(t.violet))
+                            .child(
+                                div()
+                                    .text_size(dp(10.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.violet)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(when),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(dp(12.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(t.side_text[0])
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(title),
+                    )
+            }))
             .child({
                 let hover = t.hover;
                 let active = self.calendar_open;
@@ -1944,6 +2002,7 @@ impl Nimbra {
                     .cursor_pointer()
                     .hover(move |s| if active { s } else { s.bg(hover) })
                     .press(t)
+                    .tooltip(tip(t.dark, "Календарь", "⇧⌘C"))
                     .on_click(cx.listener(|this, _, _, cx| this.open_calendar(cx)))
                     .child(icon(
                         "calendar",

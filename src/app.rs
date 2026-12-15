@@ -176,6 +176,7 @@ actions!(
         Confirm,
         ToggleTheme,
         ToggleSidebar,
+        ToggleCalendar,
         ToggleList,
         ToggleStar,
         MarkUnread,
@@ -3384,7 +3385,18 @@ impl Nimbra {
     }
 
     fn theme(&self) -> Theme {
-        Theme::of(self.dark)
+        let base = Theme::of(self.dark);
+        if self.mailbox.is_every() {
+            base
+        } else {
+            base.with_account_color(
+                self.settings
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == self.account_id)
+                    .and_then(|a| a.color.as_deref()),
+            )
+        }
     }
 
     fn visible(&self) -> Vec<usize> {
@@ -4749,6 +4761,7 @@ impl Nimbra {
             }))
             .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| this.check_for_updates(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &ToggleCalendar, _, cx| this.open_calendar(cx)))
             // Not under a sheet or dialog: what it is about would change beneath it.
             .when(!self.modal_open(), |d| {
                 d.on_action(cx.listener(|this, _: &Back, _, cx| this.go_back(cx)))

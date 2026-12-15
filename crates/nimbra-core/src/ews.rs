@@ -1,6 +1,13 @@
 //! Microsoft Exchange Web Services (EWS) provider for on-premise Exchange Server
 //! (2013 SP1, 2016, 2019) over HTTPS with Basic authentication (`DOMAIN\user` or UPN).
 //!
+//! Features:
+//! - Conversation threading via `FindConversation` + `GetConversationItems` (grouping
+//!   related messages by Exchange `ConversationId`, with accurate `UnreadCount` and
+//!   batch thread actions).
+//! - Incremental Inbox sync via `SyncFolderItems` (advancing to tip on initial sync).
+//! - Corporate directory / GAL autocomplete via `ResolveNames` (`ContactsActiveDirectory`).
+//!
 //! Security notes:
 //! - Always connects over HTTPS (`tls::https_agent()`, strict certificate verification).
 //! - Password is stored exclusively in the OS keychain (`secret_store`), never on disk or
@@ -8,10 +15,10 @@
 //! - All dynamic XML values are escaped via `xml_escape`; responses are parsed safely with
 //!   `roxmltree` (no DTD/entity expansion).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine as _;
@@ -30,6 +37,15 @@ const KEYCHAIN_SERVICE: &str = "nimbra";
 const KEYCHAIN_USER: &str = "ews-password";
 const TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Prefix distinguishing Exchange ConversationId thread keys from raw ItemId keys (e.g. drafts).
+const CONV_PREFIX: &str = "conv:";
+/// Encrypted store record for subject-merged conversation groups.
+const CONV_GROUPS_KEY: &str = "ews-conv-groups";
+/// How long GAL (`ResolveNames`) answers stay cached in memory.
+const GAL_CACHE_TTL: Duration = Duration::from_secs(600);
+/// Largest inline `cid:` image embedded as a `data:` URI (2 MB).
+const MAX_INLINE_IMAGE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_INLINE_IMAGES_PER_MSG: usize = 12;
 
 /// An Exchange EWS account's server configuration (password lives in the OS keychain).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,7 +155,15 @@ pub struct Client {
     folders: Mutex<Option<Vec<FolderInfo>>>,
     /// Distinguished folder real IDs (inbox, archive, etc.) cached after lookup.
     system_ids: Mutex<HashMap<String, String>>,
-    sync_state: Mutex<Option<String>>,
+    /// Cached item IDs per conversation thread key (`conv:<ConversationId>`).
+    conv_items: Mutex<HashMap<String, Vec<String>>>,
+    /// When multiple Exchange conversations share the same normalized subject, maps the
+    /// primary thread key (`conv:<PrimaryId>`) to all merged raw `ConversationId`s.
+    conv_groups: Mutex<HashMap<String, Vec<String>>>,
+    /// Account's encrypted store, for persisting `conv_groups` across restarts.
+    store: Mutex<Option<Arc<Store>>>,
+    /// In-memory cache of `ResolveNames` (GAL) queries.
+    gal_cache: Mutex<HashMap<String, (Instant, Vec<Person>)>>,
 }
 
 impl Client {
@@ -161,7 +185,10 @@ impl Client {
             writes: AtomicU64::new(0),
             folders: Mutex::new(None),
             system_ids: Mutex::new(HashMap::new()),
-            sync_state: Mutex::new(None),
+            conv_items: Mutex::new(HashMap::new()),
+            conv_groups: Mutex::new(HashMap::new()),
+            store: Mutex::new(None),
+            gal_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -253,7 +280,6 @@ impl Client {
         if let Ok(id) = self.distinguished_folder_id("archive") {
             return Ok(format!(r#"<t:FolderId Id="{}"/>"#, xml_escape(&id)));
         }
-        // Fallback: look for a custom "Archive" folder or create one.
         let folders = self.user_folders()?;
         if let Some(f) = folders
             .iter()
@@ -290,7 +316,6 @@ impl Client {
         check_soap_ok(&xml)?;
         let doc = roxmltree::Document::parse(&xml).context("parsing Exchange FindFolder XML")?;
 
-        // Collect known system folder IDs so we don't duplicate standard mailboxes as labels.
         let mut system = HashMap::new();
         for d in [
             "inbox",
@@ -403,6 +428,223 @@ impl Client {
         Ok(xml)
     }
 
+    /// Fetches all items in one or more Exchange conversations via `GetConversationItems`.
+    fn fetch_conversations_items(&self, conv_ids: &[String], base_shape: &str) -> Result<String> {
+        let convs_xml: String = conv_ids
+            .iter()
+            .map(|id| {
+                format!(
+                    r#"<t:Conversation><t:ConversationId Id="{}"/></t:Conversation>"#,
+                    xml_escape(id)
+                )
+            })
+            .collect();
+        let body = format!(
+            r#"<m:GetConversationItems>
+  <m:ItemShape>
+    <t:BaseShape>{base_shape}</t:BaseShape>
+    <t:BodyType>HTML</t:BodyType>
+  </m:ItemShape>
+  <m:FoldersToIgnore>
+    <t:DistinguishedFolderId Id="deleteditems"/>
+  </m:FoldersToIgnore>
+  <m:SortOrder>DateOrderAscending</m:SortOrder>
+  <m:Conversations>
+    {convs_xml}
+  </m:Conversations>
+</m:GetConversationItems>"#
+        );
+        let xml = self.soap(&body)?;
+        check_soap_ok(&xml)?;
+        Ok(xml)
+    }
+
+    fn group_conv_ids(&self, thread_key: &str, primary_conv_id: &str) -> Vec<String> {
+        self.conv_groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(thread_key)
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .unwrap_or_else(|| vec![primary_conv_id.to_string()])
+    }
+
+    /// Resolves all item IDs belonging to thread key `id` (either `conv:<ConversationId>` or a raw `ItemId`).
+    fn resolve_thread_items(&self, id: &str) -> Result<Vec<String>> {
+        let Some(conv_id) = id.strip_prefix(CONV_PREFIX) else {
+            return Ok(vec![id.to_string()]);
+        };
+        if let Some(cached) = self
+            .conv_items
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .filter(|v| !v.is_empty())
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let conv_ids = self.group_conv_ids(id, conv_id);
+        let xml = self.fetch_conversations_items(&conv_ids, "IdOnly")?;
+        let doc = roxmltree::Document::parse(&xml)?;
+        let mut ids = Vec::new();
+        for node in doc.descendants().filter(|n| is_mail_node(*n)) {
+            if let Some(item) = item_id(node)
+                && !ids.contains(&item)
+            {
+                ids.push(item);
+            }
+        }
+        if !ids.is_empty() {
+            self.remember_conv_items(id, ids.clone());
+        }
+        Ok(ids)
+    }
+
+    fn remember_conv_items(&self, conv_key: &str, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut map = self
+            .conv_items
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.len() > 2000 {
+            map.clear();
+        }
+        map.insert(conv_key.to_string(), ids);
+    }
+
+    fn remember_conv_group(&self, conv_key: &str, raw_conv_ids: Vec<String>) {
+        if raw_conv_ids.len() <= 1 {
+            return;
+        }
+        let snapshot = {
+            let mut map = self
+                .conv_groups
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if map.get(conv_key) == Some(&raw_conv_ids) {
+                return;
+            }
+            if map.len() > 2000 {
+                map.clear();
+            }
+            map.insert(conv_key.to_string(), raw_conv_ids);
+            map.clone()
+        };
+        if let Some(store) = self
+            .store
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            store.save_soon(CONV_GROUPS_KEY, snapshot);
+        }
+    }
+
+    /// Batch-fetches inline `cid:` attachments referenced in `msg.html` and embeds them as
+    /// `data:<mime>;base64,...` URIs so corporate screenshots and signatures render cleanly.
+    fn resolve_inline_images(&self, msg: &mut Message, inline: &[(String, String, String)]) {
+        if inline.is_empty() || msg.html.is_none() {
+            return;
+        }
+        let ids_xml: String = inline
+            .iter()
+            .take(MAX_INLINE_IMAGES_PER_MSG)
+            .map(|(att_id, _, _)| format!(r#"<t:AttachmentId Id="{}"/>"#, xml_escape(att_id)))
+            .collect();
+        let body = format!(
+            r#"<m:GetAttachment>
+  <m:AttachmentIds>{ids_xml}</m:AttachmentIds>
+</m:GetAttachment>"#
+        );
+        let Ok(xml) = self.soap(&body) else {
+            return;
+        };
+        let Ok(doc) = roxmltree::Document::parse(&xml) else {
+            return;
+        };
+        let mut by_id: HashMap<String, String> = HashMap::new();
+        for att in doc.descendants().filter(|n| n.has_tag_name("FileAttachment")) {
+            let Some(att_id) = att
+                .children()
+                .find(|c| c.has_tag_name("AttachmentId"))
+                .and_then(|c| c.attribute("Id"))
+            else {
+                continue;
+            };
+            if let Some(content) = child_text(att, "Content") {
+                let cleaned: String = content.chars().filter(|c| !c.is_whitespace()).collect();
+                by_id.insert(att_id.to_string(), cleaned);
+            }
+        }
+        if let Some(html) = &mut msg.html {
+            for (att_id, cid, mime) in inline.iter().take(MAX_INLINE_IMAGES_PER_MSG) {
+                if let Some(b64) = by_id.get(att_id) {
+                    let data_uri = format!("data:{mime};base64,{b64}");
+                    let needle = format!("cid:{cid}");
+                    if html.contains(&needle) {
+                        *html = html.replace(&needle, &data_uri);
+                    } else {
+                        let lower_needle = format!("cid:{}", cid.to_ascii_lowercase());
+                        if html.contains(&lower_needle) {
+                            *html = html.replace(&lower_needle, &data_uri);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lists conversations in a folder via EWS `FindConversation`, additionally merging
+    /// conversations that share the same normalized subject (e.g. without `Re:` / `Fwd:` / `Ответ:`).
+    fn list_conversations(
+        &self,
+        folder_xml: &str,
+        effective_label: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Summary>, Option<String>)> {
+        let body = format!(
+            r#"<m:FindConversation>
+  <m:IndexedPageItemView MaxEntriesReturned="{limit}" Offset="{offset}" BasePoint="Beginning"/>
+  <m:SortOrder>
+    <t:FieldOrder Order="Descending">
+      <t:FieldURI FieldURI="conversation:LastDeliveryTime"/>
+    </t:FieldOrder>
+  </m:SortOrder>
+  <m:ParentFolderId>
+    {folder_xml}
+  </m:ParentFolderId>
+</m:FindConversation>"#
+        );
+        let xml = self.soap(&body)?;
+        check_soap_ok(&xml)?;
+        let doc = roxmltree::Document::parse(&xml).context("parsing Exchange FindConversation")?;
+        let mut raw_count = 0usize;
+        let mut parsed = Vec::new();
+        for node in doc.descendants().filter(|n| n.has_tag_name("Conversation")) {
+            raw_count += 1;
+            if let Some((summary, items)) = parse_conversation(node, effective_label) {
+                parsed.push((summary, items));
+            }
+        }
+        let merged = merge_by_subject(parsed, effective_label);
+        let mut rows = Vec::with_capacity(merged.len());
+        for (summary, items, conv_ids) in merged {
+            self.remember_conv_items(&summary.id, items);
+            self.remember_conv_group(&summary.id, conv_ids);
+            rows.push(summary);
+        }
+        let next = if raw_count >= limit {
+            Some((offset + raw_count).to_string())
+        } else {
+            None
+        };
+        Ok((rows, next))
+    }
+
     fn build_message_xml(&self, outgoing: &Outgoing) -> String {
         let subject = xml_escape(&outgoing.subject);
         let (body_type, body_content) = match &outgoing.html {
@@ -487,11 +729,7 @@ impl Client {
 
 impl Provider for Client {
     fn profile(&self) -> Result<(String, String)> {
-        let state = self.sync_inbox(None)?.0;
-        *self
-            .sync_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(state.clone());
+        let state = self.sync_inbox_to_tip()?;
         Ok((self.email.clone(), state))
     }
 
@@ -504,17 +742,38 @@ impl Provider for Client {
             .folders
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
+        self.conv_items
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.conv_groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
-    fn keep_rows_in(&self, _store: &Arc<Store>) {}
+    fn keep_rows_in(&self, store: &Arc<Store>) {
+        *self.store.lock().unwrap_or_else(PoisonError::into_inner) = Some(store.clone());
+        if let Some(saved) = store.load::<HashMap<String, Vec<String>>>(CONV_GROUPS_KEY) {
+            let mut map = self
+                .conv_groups
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (k, v) in saved {
+                map.entry(k).or_insert(v);
+            }
+        }
+    }
 
     fn history(&self, start: &str) -> Result<Changes> {
-        let token = (!start.is_empty()).then_some(start);
-        let (latest, threads, new_unread_inbox) = self.sync_inbox(token)?;
-        *self
-            .sync_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(latest.clone());
+        if start.is_empty() {
+            let latest = self.sync_inbox_to_tip()?;
+            return Ok(Changes {
+                latest,
+                ..Default::default()
+            });
+        }
+        let (latest, threads, new_unread_inbox) = self.sync_inbox_changes(start)?;
         Ok(Changes {
             latest,
             threads,
@@ -545,8 +804,14 @@ impl Provider for Client {
         } else {
             label_tag.to_string()
         };
-        let recipient_row = matches!(base, View::Sent | View::Drafts);
 
+        // Use native Exchange conversation grouping for standard folders & labels.
+        // Drafts stay per-item so each draft keeps its exact ItemId for editing/sending.
+        if !matches!(base, View::Drafts | View::Starred | View::Search) {
+            return self.list_conversations(&folder_xml, &effective_label, max_entries, offset);
+        }
+
+        let recipient_row = matches!(base, View::Sent | View::Drafts);
         let restriction = if base == View::Starred {
             r#"<m:Restriction>
     <t:IsEqualTo>
@@ -558,7 +823,6 @@ impl Provider for Client {
         } else {
             String::new()
         };
-
         let query_xml = if base == View::Search {
             let q = label_id.unwrap_or("").trim();
             if q.is_empty() {
@@ -579,6 +843,7 @@ impl Provider for Client {
       <t:FieldURI FieldURI="item:Flag"/>
       <t:FieldURI FieldURI="message:ToRecipients"/>
       <t:FieldURI FieldURI="item:Preview"/>
+      <t:FieldURI FieldURI="item:ConversationId"/>
     </t:AdditionalProperties>
   </m:ItemShape>
   <m:IndexedPageItemView MaxEntriesReturned="{max_entries}" Offset="{offset}" BasePoint="Beginning"/>
@@ -605,7 +870,7 @@ impl Provider for Client {
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
 
         let mut rows = Vec::new();
-        for node in doc.descendants().filter(|n| n.has_tag_name("Message")) {
+        for node in doc.descendants().filter(|n| is_mail_node(*n)) {
             if let Some(summary) = parse_summary(node, &effective_label, recipient_row) {
                 rows.push(summary);
             }
@@ -628,24 +893,67 @@ impl Provider for Client {
     }
 
     fn summary(&self, id: &str, recipient: bool) -> Result<Summary> {
+        if let Some(conv_id) = id.strip_prefix(CONV_PREFIX) {
+            let conv_ids = self.group_conv_ids(id, conv_id);
+            let xml = self.fetch_conversations_items(&conv_ids, "Default")?;
+            let doc = roxmltree::Document::parse(&xml)?;
+            let nodes: Vec<_> = doc.descendants().filter(|n| is_mail_node(*n)).collect();
+            if nodes.is_empty() {
+                return Err(DraftGone.into());
+            }
+            let item_ids: Vec<String> = nodes.iter().filter_map(|n| item_id(*n)).collect();
+            self.remember_conv_items(id, item_ids);
+            return aggregate_conversation_summary(id, &nodes, "INBOX", recipient)
+                .ok_or_else(|| anyhow!("could not parse Exchange conversation summary"));
+        }
         let xml = self.fetch_message_node(id, false)?;
         let doc = roxmltree::Document::parse(&xml).context("parsing Exchange GetItem XML")?;
         let node = doc
             .descendants()
-            .find(|n| n.has_tag_name("Message"))
-            .ok_or_else(|| anyhow!("message not found"))?;
+            .find(|n| is_mail_node(*n))
+            .ok_or_else(|| anyhow!(DraftGone))?;
         parse_summary(node, "INBOX", recipient)
             .ok_or_else(|| anyhow!("could not parse Exchange message summary"))
     }
 
     fn thread(&self, id: &str) -> Result<Vec<Message>> {
+        if let Some(conv_id) = id.strip_prefix(CONV_PREFIX) {
+            let conv_ids = self.group_conv_ids(id, conv_id);
+            let xml = self.fetch_conversations_items(&conv_ids, "AllProperties")?;
+            let doc = roxmltree::Document::parse(&xml)?;
+            let mut seen_keys = HashSet::new();
+            let mut item_ids = Vec::new();
+            let mut messages = Vec::new();
+            for node in doc.descendants().filter(|n| is_mail_node(*n)) {
+                let Some(key) = item_id(node) else {
+                    continue;
+                };
+                if !seen_keys.insert(key.clone()) {
+                    continue;
+                }
+                item_ids.push(key.clone());
+                let (mut msg, inline) = parse_message_with_inline(node, &key, &self.email);
+                self.resolve_inline_images(&mut msg, &inline);
+                messages.push(msg);
+            }
+            if !item_ids.is_empty() {
+                self.remember_conv_items(id, item_ids);
+            }
+            messages.sort_by_key(|m| m.timestamp_ms);
+            if !messages.is_empty() {
+                return Ok(messages);
+            }
+            return Err(DraftGone.into());
+        }
         let xml = self.fetch_message_node(id, false)?;
         let doc = roxmltree::Document::parse(&xml).context("parsing Exchange GetItem XML")?;
         let node = doc
             .descendants()
-            .find(|n| n.has_tag_name("Message"))
-            .ok_or_else(|| anyhow!("message not found"))?;
-        Ok(vec![parse_message(node, id, &self.email)])
+            .find(|n| is_mail_node(*n))
+            .ok_or_else(|| anyhow!(DraftGone))?;
+        let (mut msg, inline) = parse_message_with_inline(node, id, &self.email);
+        self.resolve_inline_images(&mut msg, &inline);
+        Ok(vec![msg])
     }
 
     fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
@@ -685,7 +993,10 @@ impl Provider for Client {
     }
 
     fn change(&self, id: &str, change: Change) -> Result<()> {
-        let escaped_id = xml_escape(id);
+        let items = self.resolve_thread_items(id)?;
+        if items.is_empty() {
+            return Ok(());
+        }
         let body = match change {
             Change::MarkRead | Change::MarkUnread => {
                 let val = if matches!(change, Change::MarkRead) {
@@ -693,19 +1004,26 @@ impl Provider for Client {
                 } else {
                     "false"
                 };
-                format!(
-                    r#"<m:UpdateItem MessageDisposition="SaveOnly" ConflictResolution="AlwaysOverwrite">
-  <m:ItemChanges>
-    <t:ItemChange>
-      <t:ItemId Id="{escaped_id}"/>
+                let changes_xml: String = items
+                    .iter()
+                    .map(|item| {
+                        format!(
+                            r#"<t:ItemChange>
+      <t:ItemId Id="{}"/>
       <t:Updates>
         <t:SetItemField>
           <t:FieldURI FieldURI="message:IsRead"/>
           <t:Message><t:IsRead>{val}</t:IsRead></t:Message>
         </t:SetItemField>
       </t:Updates>
-    </t:ItemChange>
-  </m:ItemChanges>
+    </t:ItemChange>"#,
+                            xml_escape(item)
+                        )
+                    })
+                    .collect();
+                format!(
+                    r#"<m:UpdateItem MessageDisposition="SaveOnly" ConflictResolution="AlwaysOverwrite">
+  <m:ItemChanges>{changes_xml}</m:ItemChanges>
 </m:UpdateItem>"#
                 )
             }
@@ -715,19 +1033,32 @@ impl Provider for Client {
                 } else {
                     "NotFlagged"
                 };
-                format!(
-                    r#"<m:UpdateItem MessageDisposition="SaveOnly" ConflictResolution="AlwaysOverwrite">
-  <m:ItemChanges>
-    <t:ItemChange>
-      <t:ItemId Id="{escaped_id}"/>
+                // Flag/unflag the newest item (or all items on unstar).
+                let targets: &[String] = if matches!(change, Change::Star) {
+                    &items[items.len().saturating_sub(1)..]
+                } else {
+                    &items
+                };
+                let changes_xml: String = targets
+                    .iter()
+                    .map(|item| {
+                        format!(
+                            r#"<t:ItemChange>
+      <t:ItemId Id="{}"/>
       <t:Updates>
         <t:SetItemField>
           <t:FieldURI FieldURI="item:Flag"/>
           <t:Message><t:Flag><t:FlagStatus>{status}</t:FlagStatus></t:Flag></t:Message>
         </t:SetItemField>
       </t:Updates>
-    </t:ItemChange>
-  </m:ItemChanges>
+    </t:ItemChange>"#,
+                            xml_escape(item)
+                        )
+                    })
+                    .collect();
+                format!(
+                    r#"<m:UpdateItem MessageDisposition="SaveOnly" ConflictResolution="AlwaysOverwrite">
+  <m:ItemChanges>{changes_xml}</m:ItemChanges>
 </m:UpdateItem>"#
                 )
             }
@@ -736,27 +1067,31 @@ impl Provider for Client {
                 format!(
                     r#"<m:MoveItem>
   <m:ToFolderId>{dest}</m:ToFolderId>
-  <m:ItemIds><t:ItemId Id="{escaped_id}"/></m:ItemIds>
-</m:MoveItem>"#
+  <m:ItemIds>{}</m:ItemIds>
+</m:MoveItem>"#,
+                    item_ids_xml(&items)
                 )
             }
             Change::Unarchive | Change::Untrash | Change::NotSpam => format!(
                 r#"<m:MoveItem>
   <m:ToFolderId><t:DistinguishedFolderId Id="inbox"/></m:ToFolderId>
-  <m:ItemIds><t:ItemId Id="{escaped_id}"/></m:ItemIds>
-</m:MoveItem>"#
+  <m:ItemIds>{}</m:ItemIds>
+</m:MoveItem>"#,
+                item_ids_xml(&items)
             ),
             Change::Trash => format!(
                 r#"<m:MoveItem>
   <m:ToFolderId><t:DistinguishedFolderId Id="deleteditems"/></m:ToFolderId>
-  <m:ItemIds><t:ItemId Id="{escaped_id}"/></m:ItemIds>
-</m:MoveItem>"#
+  <m:ItemIds>{}</m:ItemIds>
+</m:MoveItem>"#,
+                item_ids_xml(&items)
             ),
             Change::Spam => format!(
                 r#"<m:MoveItem>
   <m:ToFolderId><t:DistinguishedFolderId Id="junkemail"/></m:ToFolderId>
-  <m:ItemIds><t:ItemId Id="{escaped_id}"/></m:ItemIds>
-</m:MoveItem>"#
+  <m:ItemIds>{}</m:ItemIds>
+</m:MoveItem>"#,
+                item_ids_xml(&items)
             ),
         };
         let xml = self.soap(&body)?;
@@ -770,16 +1105,21 @@ impl Provider for Client {
     }
 
     fn draft(&self, id: &str) -> Result<Draft> {
-        let xml = match self.fetch_message_node(id, false) {
+        let raw_id = self
+            .resolve_thread_items(id)
+            .ok()
+            .and_then(|v| v.into_iter().last())
+            .unwrap_or_else(|| id.to_string());
+        let xml = match self.fetch_message_node(&raw_id, false) {
             Ok(xml) => xml,
             Err(_) => return Err(DraftGone.into()),
         };
         let doc = roxmltree::Document::parse(&xml).map_err(|_| anyhow!(DraftGone))?;
         let node = doc
             .descendants()
-            .find(|n| n.has_tag_name("Message"))
+            .find(|n| is_mail_node(*n))
             .ok_or_else(|| anyhow!(DraftGone))?;
-        let msg = parse_message(node, id, &self.email);
+        let msg = parse_message(node, &raw_id, &self.email);
         let subject = child_text(node, "Subject").unwrap_or_default();
         let plain = msg
             .blocks
@@ -789,8 +1129,8 @@ impl Provider for Client {
             .join("\n");
         let (body, quoted) = mail::split_quote(&plain);
         Ok(Draft {
-            id: id.to_string(),
-            thread_id: id.to_string(),
+            id: raw_id.clone(),
+            thread_id: raw_id,
             from: Some(msg.from),
             to: format_people(&msg.to),
             cc: format_people(&msg.cc),
@@ -859,7 +1199,16 @@ impl Provider for Client {
     }
 
     fn delete_draft(&self, id: &str) -> Result<()> {
-        self.delete_thread(id)
+        let body = format!(
+            r#"<m:DeleteItem DeleteType="HardDelete">
+  <m:ItemIds><t:ItemId Id="{}"/></m:ItemIds>
+</m:DeleteItem>"#,
+            xml_escape(id)
+        );
+        let xml = self.soap(&body)?;
+        check_soap_ok(&xml)?;
+        self.bump_writes();
+        Ok(())
     }
 
     fn send_message(&self, outgoing: &Outgoing) -> Result<()> {
@@ -883,14 +1232,22 @@ impl Provider for Client {
     }
 
     fn delete_thread(&self, id: &str) -> Result<()> {
+        let items = self.resolve_thread_items(id)?;
+        if items.is_empty() {
+            return Ok(());
+        }
         let body = format!(
             r#"<m:DeleteItem DeleteType="HardDelete">
-  <m:ItemIds><t:ItemId Id="{}"/></m:ItemIds>
+  <m:ItemIds>{}</m:ItemIds>
 </m:DeleteItem>"#,
-            xml_escape(id)
+            item_ids_xml(&items)
         );
         let xml = self.soap(&body)?;
         check_soap_ok(&xml)?;
+        self.conv_items
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
         self.bump_writes();
         Ok(())
     }
@@ -977,13 +1334,17 @@ impl Provider for Client {
     }
 
     fn add_label(&self, id: &str, label_id: &str) -> Result<()> {
+        let items = self.resolve_thread_items(id)?;
+        if items.is_empty() {
+            return Ok(());
+        }
         let body = format!(
             r#"<m:MoveItem>
   <m:ToFolderId><t:FolderId Id="{}"/></m:ToFolderId>
-  <m:ItemIds><t:ItemId Id="{}"/></m:ItemIds>
+  <m:ItemIds>{}</m:ItemIds>
 </m:MoveItem>"#,
             xml_escape(label_id),
-            xml_escape(id)
+            item_ids_xml(&items)
         );
         let xml = self.soap(&body)?;
         check_soap_ok(&xml)?;
@@ -1016,6 +1377,7 @@ impl Provider for Client {
 
     fn counts(&self, label_ids: &[String]) -> HashMap<String, (u32, u32)> {
         let mut out = HashMap::new();
+        let mut requested: Vec<(String, String)> = Vec::with_capacity(label_ids.len());
         for label_id in label_ids {
             let folder_xml = match label_id.as_str() {
                 "INBOX" => r#"<t:DistinguishedFolderId Id="inbox"/>"#.to_string(),
@@ -1029,23 +1391,38 @@ impl Provider for Client {
                 },
                 other => format!(r#"<t:FolderId Id="{}"/>"#, xml_escape(other)),
             };
-            let body = format!(
-                r#"<m:GetFolder>
+            requested.push((label_id.clone(), folder_xml));
+        }
+        if requested.is_empty() {
+            return out;
+        }
+        // Single batched GetFolder SOAP call for all requested folders (replaces N+1 calls).
+        let ids_xml: String = requested.iter().map(|(_, xml)| xml.as_str()).collect();
+        let body = format!(
+            r#"<m:GetFolder>
   <m:FolderShape><t:BaseShape>Default</t:BaseShape></m:FolderShape>
-  <m:FolderIds>{folder_xml}</m:FolderIds>
+  <m:FolderIds>{ids_xml}</m:FolderIds>
 </m:GetFolder>"#
-            );
-            if let Ok(xml) = self.soap(&body)
-                && let Ok(doc) = roxmltree::Document::parse(&xml)
-                && let Some(folder) = doc.descendants().find(|n| n.has_tag_name("Folder"))
-            {
-                let total = child_text(folder, "TotalCount")
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(0);
-                let unread = child_text(folder, "UnreadCount")
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(0);
-                out.insert(label_id.clone(), (unread, total));
+        );
+        if let Ok(xml) = self.soap(&body)
+            && let Ok(doc) = roxmltree::Document::parse(&xml)
+        {
+            let responses = doc
+                .descendants()
+                .filter(|n| n.has_tag_name("GetFolderResponseMessage"));
+            for ((label_id, _), resp) in requested.iter().zip(responses) {
+                if resp.attribute("ResponseClass") != Some("Success") {
+                    continue;
+                }
+                if let Some(folder) = resp.descendants().find(|n| n.has_tag_name("Folder")) {
+                    let total = child_text(folder, "TotalCount")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let unread = child_text(folder, "UnreadCount")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    out.insert(label_id.clone(), (unread, total));
+                }
             }
         }
         out
@@ -1059,6 +1436,17 @@ impl Provider for Client {
         let q = query.trim();
         if q.chars().count() < 2 {
             return Ok(Vec::new());
+        }
+        let cache_key = q.to_lowercase();
+        if let Some((at, cached)) = self
+            .gal_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&cache_key)
+            .cloned()
+            && at.elapsed() < GAL_CACHE_TTL
+        {
+            return Ok(cached);
         }
         let body = format!(
             r#"<m:ResolveNames ReturnFullContactData="false" SearchScope="ContactsActiveDirectory">
@@ -1079,27 +1467,76 @@ impl Provider for Client {
                 out.push(person);
             }
         }
+        {
+            let mut cache = self
+                .gal_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cache.len() > 256 {
+                cache.retain(|_, (at, _)| at.elapsed() < GAL_CACHE_TTL);
+            }
+            cache.insert(cache_key, (Instant::now(), out.clone()));
+        }
         Ok(out)
     }
 }
 
 impl Client {
-    /// Incremental sync of Inbox via `SyncFolderItems`.
-    fn sync_inbox(&self, state: Option<&str>) -> Result<(String, Vec<String>, Vec<String>)> {
-        let sync_tag = state
-            .map(|s| format!("<m:SyncState>{}</m:SyncState>", xml_escape(s)))
-            .unwrap_or_default();
+    /// Advances `SyncFolderItems` to the current tip of Inbox (`IncludesLastItemInRange="true"`),
+    /// so subsequent `history()` polls only see genuinely new changes instead of replaying old items.
+    fn sync_inbox_to_tip(&self) -> Result<String> {
+        let mut state: Option<String> = None;
+        for _ in 0..30 {
+            let sync_tag = state
+                .as_deref()
+                .map(|s| format!("<m:SyncState>{}</m:SyncState>", xml_escape(s)))
+                .unwrap_or_default();
+            let body = format!(
+                r#"<m:SyncFolderItems>
+  <m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape>
+  <m:SyncFolderId><t:DistinguishedFolderId Id="inbox"/></m:SyncFolderId>
+  {sync_tag}
+  <m:MaxChangesReturned>512</m:MaxChangesReturned>
+</m:SyncFolderItems>"#
+            );
+            let xml = self.soap(&body)?;
+            check_soap_ok(&xml)?;
+            let doc = roxmltree::Document::parse(&xml)?;
+            let latest = doc
+                .descendants()
+                .find(|n| n.has_tag_name("SyncState"))
+                .and_then(|n| n.text())
+                .unwrap_or_default()
+                .to_string();
+            let last_in_range = doc
+                .descendants()
+                .find(|n| n.has_tag_name("IncludesLastItemInRange"))
+                .and_then(|n| n.text())
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            state = Some(latest);
+            if last_in_range {
+                break;
+            }
+        }
+        Ok(state.unwrap_or_default())
+    }
+
+    /// Incremental sync of Inbox via `SyncFolderItems`, returning ConversationId thread keys.
+    fn sync_inbox_changes(&self, state: &str) -> Result<(String, Vec<String>, Vec<String>)> {
         let body = format!(
             r#"<m:SyncFolderItems>
-  <m:ItemShape><t:BaseShape>IdOnly</t:BaseShape>
+  <m:ItemShape>
+    <t:BaseShape>IdOnly</t:BaseShape>
     <t:AdditionalProperties>
       <t:FieldURI FieldURI="message:IsRead"/>
+      <t:FieldURI FieldURI="item:ConversationId"/>
     </t:AdditionalProperties>
   </m:ItemShape>
   <m:SyncFolderId><t:DistinguishedFolderId Id="inbox"/></m:SyncFolderId>
-  {sync_tag}
+  <m:SyncState>{}</m:SyncState>
   <m:MaxChangesReturned>100</m:MaxChangesReturned>
-</m:SyncFolderItems>"#
+</m:SyncFolderItems>"#,
+            xml_escape(state)
         );
         let xml = self.soap(&body)?;
         check_soap_ok(&xml)?;
@@ -1108,40 +1545,53 @@ impl Client {
             .descendants()
             .find(|n| n.has_tag_name("SyncState"))
             .and_then(|n| n.text())
-            .unwrap_or_default()
+            .unwrap_or(state)
             .to_string();
-        if state.is_none() {
-            return Ok((latest, Vec::new(), Vec::new()));
-        }
+
+        let mut seen_threads = HashSet::new();
         let mut threads = Vec::new();
         let mut new_unread = Vec::new();
         for change in doc.descendants() {
             if change.has_tag_name("Create") {
-                if let Some(msg) = change.children().find(|c| c.has_tag_name("Message")) {
-                    if let Some(id) = item_id(msg) {
+                if let Some(msg) = change.children().find(|c| is_mail_node(*c)) {
+                    let key = conversation_key(msg).or_else(|| item_id(msg));
+                    if let Some(key) = key {
                         let unread = child_text(msg, "IsRead")
                             .is_some_and(|v| v.eq_ignore_ascii_case("false"));
-                        threads.push(id.clone());
-                        if unread {
-                            new_unread.push(id);
+                        if seen_threads.insert(key.clone()) {
+                            threads.push(key.clone());
+                        }
+                        if unread && !new_unread.contains(&key) {
+                            new_unread.push(key);
                         }
                     }
                 }
             } else if change.has_tag_name("Update") || change.has_tag_name("ReadFlagChange") {
-                if let Some(id) = change
-                    .descendants()
-                    .find(|c| c.has_tag_name("ItemId"))
-                    .and_then(|c| c.attribute("Id"))
+                let key = change
+                    .children()
+                    .find(|c| is_mail_node(*c))
+                    .and_then(conversation_key)
+                    .or_else(|| {
+                        change
+                            .descendants()
+                            .find(|c| c.has_tag_name("ItemId"))
+                            .and_then(|c| c.attribute("Id"))
+                            .map(str::to_string)
+                    });
+                if let Some(key) = key
+                    && seen_threads.insert(key.clone())
                 {
-                    threads.push(id.to_string());
+                    threads.push(key);
                 }
             } else if change.has_tag_name("Delete") {
                 if let Some(id) = change
                     .descendants()
                     .find(|c| c.has_tag_name("ItemId"))
                     .and_then(|c| c.attribute("Id"))
+                    .map(str::to_string)
+                    && seen_threads.insert(id.clone())
                 {
-                    threads.push(id.to_string());
+                    threads.push(id);
                 }
             }
         }
@@ -1150,6 +1600,28 @@ impl Client {
 }
 
 // ---------------------------------------------------------------- XML helpers
+
+fn is_mail_node(node: roxmltree::Node<'_, '_>) -> bool {
+    node.has_tag_name("Message")
+        || node.has_tag_name("MeetingRequest")
+        || node.has_tag_name("MeetingResponse")
+        || node.has_tag_name("MeetingCancellation")
+        || node.has_tag_name("PostItem")
+}
+
+fn item_ids_xml(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|id| format!(r#"<t:ItemId Id="{}"/>"#, xml_escape(id)))
+        .collect()
+}
+
+fn conversation_key(node: roxmltree::Node<'_, '_>) -> Option<String> {
+    node.children()
+        .find(|c| c.has_tag_name("ConversationId"))
+        .and_then(|c| c.attribute("Id"))
+        .map(|id| format!("{CONV_PREFIX}{id}"))
+}
 
 pub fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -1255,7 +1727,6 @@ fn recipients_xml(tag: &str, raw: &str) -> String {
     }
     let mut out = format!("<t:{tag}>");
     for item in addrs {
-        // Extract address from "Name <a@b.c>" or bare "a@b.c".
         let addr = item
             .split('<')
             .nth(1)
@@ -1291,6 +1762,214 @@ fn parse_ts(iso: Option<String>) -> i64 {
     iso.and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
         .map(|dt| dt.timestamp_millis())
         .unwrap_or(0)
+}
+
+/// Normalizes a subject for fallback thread grouping (strips `Re:`, `Fwd:`, `Fw:`, `Ответ:`,
+/// `Пересл:`, `Re[2]:`, `[EXTERNAL]`, etc. and collapses whitespace).
+fn normalize_subject(subject: &str) -> String {
+    let mut s = subject.trim().to_lowercase();
+    loop {
+        let before = s.len();
+        for prefix in [
+            "re:",
+            "fwd:",
+            "fw:",
+            "aw:",
+            "sv:",
+            "ответ:",
+            "пересл:",
+            "переслать:",
+            "[ext]",
+            "[external]",
+        ] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim_start().to_string();
+            }
+        }
+        // Strip `re[2]:` or `fwd[3]:` style prefixes.
+        if let Some(rest) = s.strip_prefix("re[")
+            && let Some((_, after)) = rest.split_once("]:")
+        {
+            s = after.trim_start().to_string();
+        }
+        if s.len() == before {
+            break;
+        }
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Merges conversations with the same non-empty normalized subject into one thread row,
+/// preserving the newest conversation's primary ID while combining item IDs and raw ConversationIds.
+fn merge_by_subject(
+    rows: Vec<(Summary, Vec<String>)>,
+    effective_label: &str,
+) -> Vec<(Summary, Vec<String>, Vec<String>)> {
+    let mut out: Vec<(Summary, Vec<String>, Vec<String>)> = Vec::with_capacity(rows.len());
+    let mut by_subj: HashMap<String, usize> = HashMap::new();
+    for (summary, items) in rows {
+        let raw_conv = summary
+            .id
+            .strip_prefix(CONV_PREFIX)
+            .unwrap_or(&summary.id)
+            .to_string();
+        let norm = normalize_subject(&summary.subject);
+        if !norm.is_empty()
+            && let Some(&idx) = by_subj.get(&norm)
+        {
+            let (target, target_items, target_convs) = &mut out[idx];
+            target.message_count += summary.message_count;
+            target.unread |= summary.unread;
+            target.starred |= summary.starred;
+            if summary.has_attachments == Some(true) {
+                target.has_attachments = Some(true);
+            }
+            if summary.timestamp_ms > target.timestamp_ms {
+                target.timestamp_ms = summary.timestamp_ms;
+                if !summary.sender.is_empty() {
+                    target.sender = summary.sender;
+                }
+            }
+            let mut labels = vec![effective_label.to_string()];
+            if target.unread {
+                labels.push("UNREAD".to_string());
+            }
+            if target.starred {
+                labels.push("STARRED".to_string());
+            }
+            target.labels = labels.clone();
+            target.message_labels = vec![labels];
+            for item in items {
+                if !target_items.contains(&item) {
+                    target_items.push(item);
+                }
+            }
+            if !target_convs.contains(&raw_conv) {
+                target_convs.push(raw_conv);
+            }
+            continue;
+        }
+        let idx = out.len();
+        if !norm.is_empty() {
+            by_subj.insert(norm, idx);
+        }
+        out.push((summary, items, vec![raw_conv]));
+    }
+    out
+}
+
+fn parse_conversation(
+    node: roxmltree::Node<'_, '_>,
+    label: &str,
+) -> Option<(Summary, Vec<String>)> {
+    let raw_conv_id = node
+        .children()
+        .find(|c| c.has_tag_name("ConversationId"))
+        .and_then(|c| c.attribute("Id"))?;
+    let id = format!("{CONV_PREFIX}{raw_conv_id}");
+    let subject = child_text(node, "ConversationTopic").unwrap_or_default();
+    let snippet = child_text(node, "Preview").unwrap_or_default();
+    let senders_list: Vec<String> = node
+        .children()
+        .find(|c| c.has_tag_name("UniqueSenders"))
+        .map(|list| {
+            list.children()
+                .filter(|c| c.has_tag_name("String"))
+                .filter_map(|c| c.text().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let sender = senders_list
+        .first()
+        .cloned()
+        .unwrap_or_default();
+    let timestamp_ms = parse_ts(child_text(node, "LastDeliveryTime"));
+    let message_count = child_text(node, "MessageCount")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let unread_count = child_text(node, "UnreadCount")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let unread = unread_count > 0;
+    let starred = child_text(node, "FlagStatus")
+        .is_some_and(|s| s.eq_ignore_ascii_case("Flagged"));
+    let has_attachments =
+        child_text(node, "HasAttachments").map(|v| v.eq_ignore_ascii_case("true"));
+    let items: Vec<String> = node
+        .children()
+        .find(|c| c.has_tag_name("ItemIds"))
+        .map(|list| {
+            list.children()
+                .filter(|c| c.has_tag_name("ItemId"))
+                .filter_map(|c| c.attribute("Id").map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut labels = vec![label.to_string()];
+    if unread {
+        labels.push("UNREAD".to_string());
+    }
+    if starred {
+        labels.push("STARRED".to_string());
+    }
+    let summary = Summary {
+        id,
+        sender,
+        sender_address: String::new(),
+        brand_domain: None,
+        authenticity: Authenticity::Unknown,
+        subject,
+        snippet,
+        timestamp_ms,
+        message_count,
+        unread,
+        starred,
+        labels: labels.clone(),
+        message_labels: vec![labels],
+        senders: Vec::new(),
+        has_attachments,
+        people: Vec::new(),
+    };
+    Some((summary, items))
+}
+
+fn aggregate_conversation_summary(
+    conv_key: &str,
+    nodes: &[roxmltree::Node<'_, '_>],
+    label: &str,
+    recipient_row: bool,
+) -> Option<Summary> {
+    let latest = *nodes.last()?;
+    let mut base = parse_summary(latest, label, recipient_row)?;
+    base.id = conv_key.to_string();
+    base.message_count = nodes.len();
+    let any_unread = nodes
+        .iter()
+        .any(|n| child_text(*n, "IsRead").is_some_and(|v| v.eq_ignore_ascii_case("false")));
+    let any_starred = nodes.iter().any(|n| {
+        n.children()
+            .find(|c| c.has_tag_name("Flag"))
+            .and_then(|f| child_text(f, "FlagStatus"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("Flagged"))
+    });
+    let any_attachments = nodes
+        .iter()
+        .any(|n| child_text(*n, "HasAttachments").is_some_and(|v| v.eq_ignore_ascii_case("true")));
+    base.unread = any_unread;
+    base.starred = any_starred;
+    base.has_attachments = Some(any_attachments);
+    let mut labels = vec![label.to_string()];
+    if any_unread {
+        labels.push("UNREAD".to_string());
+    }
+    if any_starred {
+        labels.push("STARRED".to_string());
+    }
+    base.labels = labels.clone();
+    base.message_labels = vec![labels];
+    Some(base)
 }
 
 fn parse_summary(
@@ -1368,6 +2047,16 @@ fn parse_summary(
 }
 
 fn parse_message(node: roxmltree::Node<'_, '_>, key: &str, own_email: &str) -> Message {
+    parse_message_with_inline(node, key, own_email).0
+}
+
+/// Parses an Exchange message node and returns `(Message, inline_cid_attachments)` where each
+/// inline entry is `(attachment_id, content_id, mime)` for `cid:` resolution.
+fn parse_message_with_inline(
+    node: roxmltree::Node<'_, '_>,
+    key: &str,
+    own_email: &str,
+) -> (Message, Vec<(String, String, String)>) {
     let from = node
         .children()
         .find(|c| c.has_tag_name("From"))
@@ -1404,6 +2093,7 @@ fn parse_message(node: roxmltree::Node<'_, '_>, key: &str, own_email: &str) -> M
     };
     let snippet = child_text(node, "Preview").unwrap_or_default();
 
+    let mut inline_cids = Vec::new();
     let attachments = node
         .children()
         .find(|c| c.has_tag_name("Attachments"))
@@ -1411,11 +2101,6 @@ fn parse_message(node: roxmltree::Node<'_, '_>, key: &str, own_email: &str) -> M
             list.children()
                 .filter(|c| c.has_tag_name("FileAttachment"))
                 .filter_map(|att| {
-                    let is_inline = child_text(att, "IsInline")
-                        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-                    if is_inline {
-                        return None;
-                    }
                     let att_id = att
                         .children()
                         .find(|c| c.has_tag_name("AttachmentId"))
@@ -1427,6 +2112,19 @@ fn parse_message(node: roxmltree::Node<'_, '_>, key: &str, own_email: &str) -> M
                     let size = child_text(att, "Size")
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(0);
+                    let is_inline = child_text(att, "IsInline")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                    if is_inline {
+                        if let Some(cid) = child_text(att, "ContentId")
+                            .map(|c| c.trim_matches(['<', '>']).to_string())
+                            .filter(|c| !c.is_empty())
+                            && size <= MAX_INLINE_IMAGE_BYTES
+                            && mime.starts_with("image/")
+                        {
+                            inline_cids.push((att_id, cid, mime));
+                        }
+                        return None;
+                    }
                     Some(Attachment {
                         message_id: key.to_string(),
                         attachment_id: att_id,
@@ -1447,7 +2145,7 @@ fn parse_message(node: roxmltree::Node<'_, '_>, key: &str, own_email: &str) -> M
         .collect();
     let own_copy = !own_email.is_empty() && from.address.eq_ignore_ascii_case(own_email);
 
-    Message {
+    let msg = Message {
         key: key.to_string(),
         address: from.address.clone(),
         sender: from.name.clone(),
@@ -1470,7 +2168,8 @@ fn parse_message(node: roxmltree::Node<'_, '_>, key: &str, own_email: &str) -> M
         own_copy,
         unread,
         bin: None,
-    }
+    };
+    (msg, inline_cids)
 }
 
 #[cfg(test)]
@@ -1479,7 +2178,10 @@ mod tests {
 
     #[test]
     fn normalizes_exchange_host_and_endpoint() {
-        let s = Server::new("https://Mailbox.Symmetron.ru/EWS/Exchange.asmx", "symmetron\\Georgii.Kovalev");
+        let s = Server::new(
+            "https://Mailbox.Symmetron.ru/EWS/Exchange.asmx",
+            "symmetron\\Georgii.Kovalev",
+        );
         assert_eq!(s.host, "mailbox.symmetron.ru");
         assert_eq!(
             s.endpoint().unwrap(),
@@ -1496,23 +2198,26 @@ mod tests {
     }
 
     #[test]
-    fn parses_find_item_summary() {
-        let xml = r#"<Message>
-          <ItemId Id="AAMk123"/>
-          <Subject>Quarterly Report</Subject>
-          <DateTimeReceived>2026-12-15T09:00:00Z</DateTimeReceived>
+    fn parses_find_conversation() {
+        let xml = r#"<Conversation>
+          <ConversationId Id="AAQk123"/>
+          <ConversationTopic>Project Sync</ConversationTopic>
+          <UniqueSenders><String>Alice</String><String>Bob</String></UniqueSenders>
+          <LastDeliveryTime>2026-12-15T12:00:00Z</LastDeliveryTime>
+          <MessageCount>3</MessageCount>
+          <UnreadCount>1</UnreadCount>
           <HasAttachments>true</HasAttachments>
-          <From><Mailbox><Name>Alice</Name><EmailAddress>alice@symmetron.ru</EmailAddress></Mailbox></From>
-          <IsRead>false</IsRead>
-          <Preview>Please find attached...</Preview>
-        </Message>"#;
+          <FlagStatus>Flagged</FlagStatus>
+          <ItemIds><ItemId Id="i1"/><ItemId Id="i2"/><ItemId Id="i3"/></ItemIds>
+        </Conversation>"#;
         let doc = roxmltree::Document::parse(xml).unwrap();
-        let sum = parse_summary(doc.root_element(), "INBOX", false).unwrap();
-        assert_eq!(sum.id, "AAMk123");
+        let (sum, items) = parse_conversation(doc.root_element(), "INBOX").unwrap();
+        assert_eq!(sum.id, "conv:AAQk123");
+        assert_eq!(sum.subject, "Project Sync");
         assert_eq!(sum.sender, "Alice");
-        assert_eq!(sum.sender_address, "alice@symmetron.ru");
-        assert_eq!(sum.subject, "Quarterly Report");
+        assert_eq!(sum.message_count, 3);
         assert!(sum.unread);
-        assert_eq!(sum.has_attachments, Some(true));
+        assert!(sum.starred);
+        assert_eq!(items, vec!["i1", "i2", "i3"]);
     }
 }

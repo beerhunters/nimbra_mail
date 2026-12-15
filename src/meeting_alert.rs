@@ -3,6 +3,7 @@
 //! displays both a floating always-on-top Join popup and a macOS notification.
 
 use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use chrono::{Local, TimeZone};
@@ -17,12 +18,27 @@ use crate::theme::{SANS, Theme};
 
 /// Alert 2 minutes before the meeting starts.
 const LEAD_SECS: i64 = 120;
-/// Poll macOS Calendar every 20 seconds on a background thread.
+/// Poll macOS Calendar every 20 seconds on a background thread (or sooner on EventKit change).
 const POLL_SECS: u64 = 20;
+/// Snooze duration when clicking «1 мин».
+const SNOOZE_SECS: u64 = 60;
 /// Popup card size (points) plus transparent margin for shadow.
-const CARD_W: f32 = 340.;
+const CARD_W: f32 = 360.;
 const CARD_H: f32 = 132.;
 const MARGIN: f32 = 16.;
+
+static NEXT_MEETING: LazyLock<Mutex<Option<CalendarEvent>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Returns the next upcoming video meeting within the next hour (cached by the background
+/// watcher so UI rendering never blocks on EventKit).
+pub fn next_upcoming_meeting() -> Option<CalendarEvent> {
+    let ev = NEXT_MEETING.lock().ok()?.clone()?;
+    let now = Local::now().timestamp();
+    if ev.start_ts - now < -120 || ev.start_ts - now > 3600 {
+        return None;
+    }
+    Some(ev)
+}
 
 /// Starts the background calendar watcher on macOS.
 pub fn start(cx: &mut App) {
@@ -54,17 +70,47 @@ pub fn start(cx: &mut App) {
     if calendar_macos::access() == Access::NotDetermined {
         calendar_macos::request_access(|granted| {
             eprintln!("nimbra: calendar access granted={granted}");
+            if granted {
+                calendar_macos::start_observing_changes();
+            }
         });
+    } else {
+        calendar_macos::start_observing_changes();
     }
 
     cx.spawn(async move |cx| {
         let mut alerted: HashSet<String> = HashSet::new();
+        let mut last_gen = calendar_macos::change_generation();
         loop {
             let events = cx
                 .background_executor()
                 .spawn(async { calendar_macos::upcoming_meetings(3600.0) })
                 .await;
             let now = Local::now().timestamp();
+
+            // Update the cached next meeting for the sidebar pill.
+            let next_one = events
+                .iter()
+                .find(|ev| (-120..=3600).contains(&(ev.start_ts - now)))
+                .cloned();
+            let changed = if let Ok(mut slot) = NEXT_MEETING.lock() {
+                if *slot != next_one {
+                    *slot = next_one;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed {
+                let _ = cx.update(|cx| {
+                    if let Some(win) = crate::main_window(cx) {
+                        let _ = win.update(cx, |_, _, cx| cx.notify());
+                    }
+                });
+            }
+
             // Prune old alerted ids once the meeting is well in the past.
             if alerted.len() > 200 {
                 alerted.clear();
@@ -75,9 +121,17 @@ pub fn start(cx: &mut App) {
                     let _ = cx.update(|cx| alert_for(event, cx));
                 }
             }
-            cx.background_executor()
-                .timer(Duration::from_secs(POLL_SECS))
-                .await;
+            // Wait up to POLL_SECS, waking early if EventKit fires EKEventStoreChangedNotification.
+            for _ in 0..(POLL_SECS / 2) {
+                cx.background_executor()
+                    .timer(Duration::from_secs(2))
+                    .await;
+                let g = calendar_macos::change_generation();
+                if g != last_gen {
+                    last_gen = g;
+                    break;
+                }
+            }
         }
     })
     .detach();
@@ -312,8 +366,8 @@ impl Render for MeetingAlertView {
                             )
                             .child(
                                 div()
-                                    .id("meeting-dismiss-btn")
-                                    .px(px(14.))
+                                    .id("meeting-snooze-btn")
+                                    .px(px(11.))
                                     .h(px(32.))
                                     .rounded(px(8.))
                                     .bg(t.hover)
@@ -324,7 +378,36 @@ impl Render for MeetingAlertView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(13.))
+                                    .text_size(px(12.5))
+                                    .text_color(t.text2)
+                                    .child("1 мин")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let snoozed = this.event.clone();
+                                        cx.spawn(async move |_, cx| {
+                                            cx.background_executor()
+                                                .timer(Duration::from_secs(SNOOZE_SECS))
+                                                .await;
+                                            let _ = cx.update(|cx| open_popup(snoozed, cx));
+                                        })
+                                        .detach();
+                                        window.remove_window();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("meeting-dismiss-btn")
+                                    .px(px(12.))
+                                    .h(px(32.))
+                                    .rounded(px(8.))
+                                    .bg(t.hover)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .hover(|s| s.bg(t.selected))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.5))
                                     .text_color(t.text2)
                                     .child("Закрыть")
                                     .on_click(cx.listener(|_, _, window, _| {

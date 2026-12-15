@@ -28,6 +28,8 @@ pub struct CalendarItem {
     pub end_ts: i64,
     pub all_day: bool,
     pub calendar: String,
+    /// Calendar color as `#rrggbb` (from `EKCalendar.color`), if available.
+    pub color: Option<String>,
     pub location: Option<String>,
     pub link: Option<MeetingLink>,
 }
@@ -57,9 +59,78 @@ mod macos {
     use super::{Access, CalendarEvent, CalendarItem};
     use objc::runtime::{BOOL, Object, YES};
     use objc::{class, msg_send, sel, sel_impl};
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[link(name = "EventKit", kind = "framework")]
     unsafe extern "C" {}
+
+    static CHANGE_GEN: AtomicU64 = AtomicU64::new(0);
+    static OBSERVER_INIT: Once = Once::new();
+
+    /// Registers a process-wide observer for `EKEventStoreChangedNotification` so UI views
+    /// and the meeting watcher can react immediately when macOS Calendar or Exchange events change.
+    pub fn start_observing_changes() {
+        if access() != Access::Authorized {
+            return;
+        }
+        OBSERVER_INIT.call_once(|| {
+            let handler = block::ConcreteBlock::new(move |_note: *mut Object| {
+                CHANGE_GEN.fetch_add(1, Ordering::Relaxed);
+            })
+            .copy();
+            unsafe {
+                objc::rc::autoreleasepool(|| {
+                    // EventKit delivers change notifications only while an EKEventStore is alive.
+                    let store: *mut Object = msg_send![class!(EKEventStore), new];
+                    if store.is_null() {
+                        return;
+                    }
+                    let center: *mut Object = msg_send![class!(NSNotificationCenter), defaultCenter];
+                    let name = ns_string("EKEventStoreChangedNotification");
+                    let nil: *mut Object = std::ptr::null_mut();
+                    let _token: *mut Object = msg_send![
+                        center,
+                        addObserverForName: name
+                                    object: store
+                                     queue: nil
+                                usingBlock: &*handler
+                    ];
+                    // Intentionally keep `store` and `_token` alive for the process lifetime.
+                    std::mem::forget(handler);
+                });
+            }
+        });
+    }
+
+    pub fn change_generation() -> u64 {
+        CHANGE_GEN.load(Ordering::Relaxed)
+    }
+
+    unsafe fn calendar_hex_color(cal: *mut Object) -> Option<String> {
+        if cal.is_null() {
+            return None;
+        }
+        unsafe {
+            let color: *mut Object = msg_send![cal, color];
+            if color.is_null() {
+                return None;
+            }
+            let srgb: *mut Object = msg_send![class!(NSColorSpace), sRGBColorSpace];
+            if srgb.is_null() {
+                return None;
+            }
+            let rgb: *mut Object = msg_send![color, colorUsingColorSpace: srgb];
+            if rgb.is_null() {
+                return None;
+            }
+            let r: f64 = msg_send![rgb, redComponent];
+            let g: f64 = msg_send![rgb, greenComponent];
+            let b: f64 = msg_send![rgb, blueComponent];
+            let to_u8 = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            Some(format!("#{:02x}{:02x}{:02x}", to_u8(r), to_u8(g), to_u8(b)))
+        }
+    }
 
     unsafe fn ns_string(text: &str) -> *mut Object {
         unsafe {
@@ -332,6 +403,7 @@ mod macos {
                             } else {
                                 rust_string(msg_send![cal_obj, title]).unwrap_or_default()
                             };
+                            let color = calendar_hex_color(cal_obj);
                             let title = rust_string(msg_send![ev, title])
                                 .filter(|s| !s.trim().is_empty())
                                 .unwrap_or_else(|| "(Без названия)".to_string());
@@ -346,6 +418,7 @@ mod macos {
                                 end_ts: end_sec,
                                 all_day,
                                 calendar,
+                                color,
                                 location,
                                 link,
                             });
@@ -361,7 +434,10 @@ mod macos {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{access, available, events_in_range, request_access, upcoming_meetings};
+pub use macos::{
+    access, available, change_generation, events_in_range, request_access,
+    start_observing_changes, upcoming_meetings,
+};
 
 #[cfg(not(target_os = "macos"))]
 pub fn available() -> bool {
@@ -386,4 +462,12 @@ pub fn upcoming_meetings(_window_secs: f64) -> Vec<CalendarEvent> {
 #[cfg(not(target_os = "macos"))]
 pub fn events_in_range(_start_ts: i64, _end_ts: i64) -> Vec<CalendarItem> {
     Vec::new()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn start_observing_changes() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn change_generation() -> u64 {
+    0
 }
