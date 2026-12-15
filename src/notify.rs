@@ -73,9 +73,17 @@ fn ids_of(account: &str, thread: &str) -> [String; 2] {
 
 #[cfg_attr(any(target_os = "windows", target_os = "linux"), allow(dead_code))]
 const CATEGORY: &str = "thread";
+#[cfg(target_os = "macos")]
+const MEETING_CATEGORY: &str = "meeting";
+#[cfg(target_os = "macos")]
+const MEETING_JOIN: &str = "join";
 pub(crate) const ARCHIVE: &str = "archive";
 pub(crate) const MARK_READ: &str = "read";
 pub(crate) const TRASH: &str = "trash";
+
+#[cfg(target_os = "macos")]
+static MEETING_URLS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
 
 pub(crate) fn action_of(identifier: &str) -> NoteAction {
     match identifier {
@@ -309,6 +317,20 @@ pub fn show_while_active() {
                     return;
                 }
                 let id = rust_string(msg_send![request, identifier]);
+                if let Some(meeting_id) = id.as_deref().filter(|s| s.starts_with("meeting:")) {
+                    let act = action.as_deref().unwrap_or_default();
+                    let clicked_join = act == MEETING_JOIN
+                        || act == "com.apple.UNNotificationDefaultActionIdentifier"
+                        || act.is_empty();
+                    let url = MEETING_URLS
+                        .lock()
+                        .ok()
+                        .and_then(|mut map| map.remove(meeting_id));
+                    if clicked_join && let Some(url) = url {
+                        crate::calendar_macos::open_meeting_url(&url);
+                    }
+                    return;
+                }
                 if let Some(about) = id.as_deref().and_then(about) {
                     crate::integration::post(crate::integration::Event::Notification {
                         account: about.account,
@@ -401,10 +423,70 @@ pub fn set_buttons() {
         if category.is_null() {
             return;
         }
-        let categories: *mut Object = msg_send![class!(NSSet), setWithObject: category];
+        let join_action = action(MEETING_JOIN, "Подключиться");
+        let join_actions: *mut Object = msg_send![class!(NSArray),
+            arrayWithObjects: &join_action as *const *mut Object count: 1usize];
+        let meeting_category: *mut Object = msg_send![class!(UNNotificationCategory),
+            categoryWithIdentifier: ns_string(MEETING_CATEGORY)
+                           actions: join_actions
+                 intentIdentifiers: intents
+                           options: 0usize];
+        let categories: *mut Object = if !meeting_category.is_null() {
+            let list = [category, meeting_category];
+            msg_send![class!(NSSet), setWithObjects: list.as_ptr() count: list.len()]
+        } else {
+            msg_send![class!(NSSet), setWithObject: category]
+        };
         let _: () = msg_send![center, setNotificationCategories: categories];
     }
 }
+
+/// Posts a macOS notification for an upcoming calendar meeting with a "Подключиться" button.
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+pub fn show_meeting(event_id: &str, title: &str, subtitle: &str, url: &str) {
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+
+    if !available() || !crate::meeting_links::is_safe_meeting_url(url) {
+        return;
+    }
+    let note_id = format!("meeting:{event_id}");
+    if let Ok(mut map) = MEETING_URLS.lock() {
+        if map.len() > 64 {
+            map.clear();
+        }
+        map.insert(note_id.clone(), url.to_string());
+    }
+    unsafe {
+        objc::rc::autoreleasepool(|| {
+            let content: *mut Object = msg_send![class!(UNMutableNotificationContent), new];
+            if content.is_null() {
+                return;
+            }
+            let _: () = msg_send![content, setTitle: ns_string(title)];
+            let _: () = msg_send![content, setSubtitle: ns_string(subtitle)];
+            let _: () = msg_send![content, setBody: ns_string("Нажмите, чтобы подключиться к встрече")];
+            let _: () = msg_send![content, setCategoryIdentifier: ns_string(MEETING_CATEGORY)];
+            let sound: *mut Object = msg_send![class!(UNNotificationSound), defaultSound];
+            let _: () = msg_send![content, setSound: sound];
+            let nil: *mut Object = std::ptr::null_mut();
+            let request: *mut Object = msg_send![
+                class!(UNNotificationRequest),
+                requestWithIdentifier: ns_string(&note_id)
+                              content: content
+                              trigger: nil
+            ];
+            let _: () = msg_send![content, release];
+            if !request.is_null() {
+                let _: () = msg_send![center(), addNotificationRequest: request withCompletionHandler: nil];
+            }
+        });
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn show_meeting(_event_id: &str, _title: &str, _subtitle: &str, _url: &str) {}
 
 /// Wait for the system's answer before trying a sample notification. An error
 /// differs from a user declining permission.

@@ -47,6 +47,10 @@ mod print;
 mod quitting;
 mod quoted;
 mod saving;
+mod calendar_macos;
+mod calendar_window;
+mod meeting_alert;
+mod meeting_links;
 mod scheduled_box;
 mod shortcuts;
 mod sidebar_prefs;
@@ -794,6 +798,7 @@ fn main() {
         // Set up notifications before anything else, so a click on one that launched the
         // app is not missed (it waits in `integration` until the app reads it).
         notify::show_while_active();
+        meeting_alert::start(cx);
         if !away {
             cx.activate(true);
         }

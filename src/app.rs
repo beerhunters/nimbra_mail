@@ -922,6 +922,9 @@ pub struct Nimbra {
     )>,
     /// The Settings window, while it is open.
     settings_window: Option<gpui::WindowHandle<SettingsWindow>>,
+    /// Right-side Calendar drawer state and embedded panel entity.
+    pub(crate) calendar_open: bool,
+    calendar_panel: Option<gpui::Entity<crate::calendar_window::CalendarWindow>>,
     /// Composers that are closed but still saving, waiting to send, or discarded.
     parked: Vec<(Parked, Composer)>,
     /// The timer that finishes each parked composer, by serial (`finish_parked_later`).
@@ -1908,6 +1911,8 @@ impl Nimbra {
             editor_keys: false,
             settings,
             settings_window: None,
+            calendar_open: false,
+            calendar_panel: None,
             message_windows: Vec::new(),
             pending_notes: Vec::new(),
             others: HashMap::new(),
@@ -3230,6 +3235,34 @@ impl Nimbra {
             );
             me.update(cx, |n, _| n.settings_window = opened.ok());
         });
+    }
+
+    /// Toggles the right-side Calendar drawer inside the main window.
+    pub(crate) fn open_calendar(&mut self, cx: &mut Context<Self>) {
+        if self.calendar_open {
+            self.calendar_open = false;
+            cx.notify();
+            return;
+        }
+        if let Some(panel) = &self.calendar_panel {
+            panel.update(cx, |p, cx| p.refresh_on_open(cx));
+        } else {
+            let owner = cx.entity().downgrade();
+            let panel = cx.new(|cx| {
+                crate::calendar_window::CalendarWindow::new(
+                    move |_, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.calendar_open = false;
+                            cx.notify();
+                        });
+                    },
+                    cx,
+                )
+            });
+            self.calendar_panel = Some(panel);
+        }
+        self.calendar_open = true;
+        cx.notify();
     }
 
     /// Puts `text` on the clipboard and marks `key` as just copied for a moment.
@@ -4805,6 +4838,12 @@ impl Nimbra {
                 Status::Loading => d.child(self.skeleton(&t)),
                 _ => d.child(self.status_screen(&t, cx)),
             })
+            .when_some(
+                self.calendar_open
+                    .then(|| self.calendar_panel.clone())
+                    .flatten(),
+                |d, panel| d.child(panel),
+            )
             .when(self.offline && !list_shown && place.is_none(), |d| {
                 // No list and no reload button to carry it.
                 d.child(

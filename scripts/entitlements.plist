@@ -3,5 +3,6 @@
 <plist version="1.0">
 <dict>
   <key>com.apple.security.personal-information.addressbook</key><true/>
+  <key>com.apple.security.personal-information.calendars</key><true/>
 </dict>
 </plist>

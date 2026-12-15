@@ -1928,6 +1928,36 @@ impl Nimbra {
             .children(update)
             .children(updated)
             .children(downloading)
+            .child({
+                let hover = t.hover;
+                let active = self.calendar_open;
+                div()
+                    .id("sidebar-calendar")
+                    .mb(dp(4.))
+                    .px(dp(8.))
+                    .py(dp(7.))
+                    .rounded(dp(9.))
+                    .when(active, |d| d.bg(t.selected))
+                    .flex()
+                    .items_center()
+                    .gap(dp(10.))
+                    .cursor_pointer()
+                    .hover(move |s| if active { s } else { s.bg(hover) })
+                    .press(t)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_calendar(cx)))
+                    .child(icon(
+                        "calendar",
+                        16.,
+                        if active { t.violet } else { t.side_text[1] },
+                    ))
+                    .child(
+                        div()
+                            .text_size(dp(13.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if active { t.violet } else { t.side_text[0] })
+                            .child("Календарь"),
+                    )
+            })
             // The whole row opens Settings: the profile, its name and the gear. Light and
             // dark live in Settings › Appearance (and ⌘⇧L), not here.
             .child({
