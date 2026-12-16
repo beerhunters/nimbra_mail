@@ -217,15 +217,38 @@ pub fn apply_to_summary(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                match resolve_or_create_label(client, folder)
-                    .and_then(|label_id| client.relabel(&summary.id, &[label_id.as_str()], &["INBOX"]))
-                {
-                    Ok(()) => moved = true,
+                match resolve_or_create_label(client, folder) {
+                    Ok(label_id) => {
+                        let already_there = summary
+                            .labels
+                            .iter()
+                            .any(|l| l == &label_id || l.eq_ignore_ascii_case(folder));
+                        let in_inbox = summary
+                            .labels
+                            .iter()
+                            .any(|l| l.eq_ignore_ascii_case("INBOX"));
+                        if !already_there || in_inbox {
+                            match client.relabel(&summary.id, &[label_id.as_str()], &["INBOX"]) {
+                                Ok(()) => moved = true,
+                                Err(err) => {
+                                    eprintln!(
+                                        "nimbra: rule {:?} move to {folder:?} failed: {err}",
+                                        rule.name
+                                    )
+                                }
+                            }
+                        }
+                    }
                     Err(err) => {
-                        eprintln!("nimbra: rule {:?} move to {folder:?} failed: {err}", rule.name)
+                        eprintln!("nimbra: rule {:?} resolve {folder:?} failed: {err}", rule.name)
                     }
                 }
-            } else if rule.archive {
+            } else if rule.archive
+                && summary
+                    .labels
+                    .iter()
+                    .any(|l| l.eq_ignore_ascii_case("INBOX"))
+            {
                 if let Err(err) = client.change(&summary.id, Change::Archive) {
                     eprintln!("nimbra: rule {:?} archive failed: {err}", rule.name);
                 } else {
@@ -272,28 +295,49 @@ pub fn apply_to_incoming(
     (kept, matched)
 }
 
-/// Applies active rules to the current Inbox threads (for the manual "Apply to Inbox" action).
-/// Returns the number of threads affected.
-pub fn apply_to_inbox(
+/// Applies active rules across Inbox and Archive (Done) threads with pagination
+/// (for the manual "Apply to all mail" action). Returns the number of threads matched.
+pub fn apply_to_all_mail(
     client: &mail::Client,
     account_id: &str,
     rules: &[MailRule],
-    limit: usize,
+    max_pages: usize,
 ) -> Result<usize> {
     let active: Vec<MailRule> = rules
         .iter()
-        .filter(|r| r.enabled && r.has_condition() && r.has_action() && r.applies_to_account(account_id))
+        .filter(|r| {
+            r.enabled && r.has_condition() && r.has_action() && r.applies_to_account(account_id)
+        })
         .cloned()
         .collect();
     if active.is_empty() {
         return Ok(0);
     }
-    let (threads, _) = client.threads_page(View::Inbox, None, limit.clamp(1, 100), None)?;
+    let mut seen = std::collections::HashSet::new();
     let mut matched = 0usize;
-    for summary in &threads {
-        let (hit, _) = apply_to_summary(client, account_id, summary, &active);
-        if hit {
-            matched += 1;
+    let pages = max_pages.clamp(1, 10);
+    for view in [View::Inbox, View::Done] {
+        let mut page: Option<String> = None;
+        for _ in 0..pages {
+            let Ok((threads, next)) = client.threads_page(view, None, 100, page.as_deref()) else {
+                break;
+            };
+            if threads.is_empty() {
+                break;
+            }
+            for summary in &threads {
+                if !seen.insert(summary.id.clone()) {
+                    continue;
+                }
+                let (hit, _) = apply_to_summary(client, account_id, summary, &active);
+                if hit {
+                    matched += 1;
+                }
+            }
+            if next.is_none() {
+                break;
+            }
+            page = next;
         }
     }
     Ok(matched)

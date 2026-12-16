@@ -7786,7 +7786,7 @@ impl SettingsWindow {
                     .when(!rules.is_empty(), |d| {
                         let owner = self.owner.clone();
                         d.child(
-                            button(t, ButtonKind::Secondary, "Применить ко Входящим", None)
+                            button(t, ButtonKind::Secondary, "Применить ко всем письмам", None)
                                 .id("rule-apply-now-btn")
                                 .press_soft()
                                 .on_click(move |_, _, cx| {

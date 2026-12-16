@@ -1787,7 +1787,7 @@ impl Nimbra {
             cx.notify();
             return;
         }
-        self.notice = Some("Применяю правила к входящим…".into());
+        self.notice = Some("Применяю правила ко всем письмам…".into());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let total = cx
@@ -1795,7 +1795,7 @@ impl Nimbra {
                 .spawn(async move {
                     let mut total = 0usize;
                     for (acc_id, client) in clients {
-                        match nimbra_core::rules::apply_to_inbox(&*client, &acc_id, &rules, 50) {
+                        match nimbra_core::rules::apply_to_all_mail(&*client, &acc_id, &rules, 5) {
                             Ok(n) => total += n,
                             Err(err) => {
                                 eprintln!("nimbra: apply rules for {acc_id} failed: {err}")
@@ -1807,7 +1807,7 @@ impl Nimbra {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.notice = Some(if total == 0 {
-                    "Подходящих писем во Входящих не найдено".into()
+                    "Подходящих писем не найдено".into()
                 } else {
                     format!("Правила применены: обработано {total} писем").into()
                 });
