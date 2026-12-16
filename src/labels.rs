@@ -1251,6 +1251,79 @@ impl Nimbra {
     /// case), on each one's server; the others keep theirs. A server that refuses it is
     /// named, and the label is made in the rest all the same. Network, one account at a
     /// time.
+    /// Ensures a folder/label named `folder` exists on the target account (or all connected
+    /// accounts when `account_id` is `None`), creating it on the server and updating the
+    /// sidebar immediately when missing.
+    pub(super) fn ensure_rule_folder(
+        &mut self,
+        account_id: Option<String>,
+        folder: String,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = folder.trim().to_string();
+        if folder.is_empty() {
+            return;
+        }
+        let targets: Vec<(String, Arc<mail::Client>)> = match account_id.as_deref() {
+            Some(id) if !id.is_empty() => {
+                if nimbra_core::listing::label_named(self.labels_of(id), &folder).is_some() {
+                    return;
+                }
+                self.client_for(Some(id))
+                    .map(|c| vec![(id.to_string(), c)])
+                    .unwrap_or_default()
+            }
+            _ => self
+                .settings
+                .accounts
+                .iter()
+                .filter(|a| {
+                    nimbra_core::listing::label_named(self.labels_of(&a.id), &folder).is_none()
+                })
+                .filter_map(|a| Some((a.id.clone(), self.client_for(Some(&a.id))?)))
+                .collect(),
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let generation = self.account_gen;
+        let working = self.writes.begin();
+        let name = folder.clone();
+        cx.spawn(async move |this, cx| {
+            let created = cx
+                .background_executor()
+                .spawn(async move {
+                    let _working = working;
+                    targets
+                        .into_iter()
+                        .filter_map(|(acc, client)| match client.create_label(&name) {
+                            Ok(label) => Some((acc, label)),
+                            Err(err) => {
+                                eprintln!("nimbra: create rule folder {name:?} for {acc} failed: {err}");
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            if created.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                for (acc, label) in created {
+                    if acc == this.account_id && this.account_gen == generation {
+                        this.change_labels(|labels| labels.push(label), cx);
+                    } else {
+                        this.learn_label(&acc, label);
+                    }
+                }
+                this.merge_every_labels();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn create_label_everywhere(
         &mut self,
         name: String,

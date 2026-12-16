@@ -366,6 +366,8 @@ pub(super) struct SettingsWindow {
     rule_mark_read: bool,
     rule_star: bool,
     rule_trash: bool,
+    rule_editing: Option<String>,
+    rule_folder_open: bool,
     rule_error: Option<SharedString>,
     record_focus: FocusHandle,
     /// The shortcut whose key was typed last, whose field has the keyboard after.
@@ -551,6 +553,8 @@ impl SettingsWindow {
             rule_mark_read: false,
             rule_star: false,
             rule_trash: false,
+            rule_editing: None,
+            rule_folder_open: false,
             rule_error: None,
             room: f32::MAX,
             single: false,
@@ -7297,6 +7301,8 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         self.tab = Tab::Rules;
+        self.rule_editing = None;
+        self.rule_folder_open = false;
         self.rule_account = account;
         self.rule_error = None;
         self.rule_from.update(cx, |i, cx| i.set(from, usize::MAX, cx));
@@ -7307,56 +7313,40 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn add_rule(&mut self, cx: &mut Context<Self>) {
-        let from = self.rule_from.read(cx).text().trim().to_string();
-        let subject = self.rule_subject.read(cx).text().trim().to_string();
-        let snippet = self.rule_snippet.read(cx).text().trim().to_string();
-        let folder = self.rule_folder.read(cx).text().trim().to_string();
-        let move_to_label = if self.rule_move && !folder.is_empty() {
-            Some(folder)
-        } else {
-            None
-        };
-        let id = format!(
-            "rule-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        );
-        let rule = nimbra_core::rules::MailRule {
-            id,
-            name: String::new(),
-            enabled: true,
-            account_id: self.rule_account.clone(),
-            subject_contains: subject,
-            from_contains: from,
-            snippet_contains: snippet,
-            archive: self.rule_archive && !self.rule_move && !self.rule_trash,
-            move_to_label,
-            mark_read: self.rule_mark_read && !self.rule_trash,
-            star: self.rule_star && !self.rule_trash,
-            trash: self.rule_trash,
-        };
-        if !rule.has_condition() {
-            self.rule_error = Some("Укажите хотя бы одно условие (отправитель, тема или текст)".into());
-            cx.notify();
-            return;
-        }
-        if !rule.has_action() {
-            self.rule_error = Some(
-                if self.rule_move {
-                    "Укажите название папки для перемещения"
-                } else {
-                    "Выберите хотя бы одно действие"
-                }
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
+    fn start_edit_rule(&mut self, rule: nimbra_core::rules::MailRule, cx: &mut Context<Self>) {
+        self.rule_editing = Some(rule.id);
+        self.rule_folder_open = false;
+        self.rule_account = rule.account_id;
+        self.rule_archive = rule.archive;
+        self.rule_move = rule
+            .move_to_label
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        self.rule_mark_read = rule.mark_read;
+        self.rule_star = rule.star;
+        self.rule_trash = rule.trash;
         self.rule_error = None;
-        self.set(cx, |n| n.settings.rules.push(rule));
+        self.rule_from
+            .update(cx, |i, cx| i.set(rule.from_contains, usize::MAX, cx));
+        self.rule_subject
+            .update(cx, |i, cx| i.set(rule.subject_contains, usize::MAX, cx));
+        self.rule_snippet
+            .update(cx, |i, cx| i.set(rule.snippet_contains, usize::MAX, cx));
+        self.rule_folder.update(cx, |i, cx| {
+            i.set(rule.move_to_label.unwrap_or_default(), usize::MAX, cx)
+        });
+        cx.notify();
+    }
+
+    fn clear_rule_form(&mut self, cx: &mut Context<Self>) {
+        self.rule_editing = None;
+        self.rule_folder_open = false;
+        self.rule_error = None;
+        self.rule_archive = true;
+        self.rule_move = false;
+        self.rule_mark_read = false;
+        self.rule_star = false;
+        self.rule_trash = false;
         self.rule_from
             .update(cx, |i, cx| i.set(String::new(), 0, cx));
         self.rule_subject
@@ -7368,6 +7358,81 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    fn save_rule(&mut self, cx: &mut Context<Self>) {
+        let from = self.rule_from.read(cx).text().trim().to_string();
+        let subject = self.rule_subject.read(cx).text().trim().to_string();
+        let snippet = self.rule_snippet.read(cx).text().trim().to_string();
+        let folder = self.rule_folder.read(cx).text().trim().to_string();
+        let move_to_label = if self.rule_move && !folder.is_empty() {
+            Some(folder.clone())
+        } else {
+            None
+        };
+        let editing_id = self.rule_editing.clone();
+        let id = editing_id.clone().unwrap_or_else(|| {
+            format!(
+                "rule-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            )
+        });
+        let rule = nimbra_core::rules::MailRule {
+            id,
+            name: String::new(),
+            enabled: true,
+            account_id: self.rule_account.clone(),
+            subject_contains: subject,
+            from_contains: from,
+            snippet_contains: snippet,
+            archive: self.rule_archive && !self.rule_move && !self.rule_trash,
+            move_to_label: move_to_label.clone(),
+            mark_read: self.rule_mark_read && !self.rule_trash,
+            star: self.rule_star && !self.rule_trash,
+            trash: self.rule_trash,
+        };
+        if !rule.has_condition() {
+            self.rule_error =
+                Some("Укажите хотя бы одно условие (отправитель, тема или текст)".into());
+            cx.notify();
+            return;
+        }
+        if !rule.has_action() {
+            self.rule_error = Some(
+                if self.rule_move {
+                    "Выберите или введите название папки для перемещения"
+                } else {
+                    "Выберите хотя бы одно действие"
+                }
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let target_account = rule.account_id.clone();
+        self.set(cx, move |n| {
+            if let Some(edit_id) = editing_id
+                && let Some(slot) = n.settings.rules.iter_mut().find(|r| r.id == edit_id)
+            {
+                let was_enabled = slot.enabled;
+                *slot = rule;
+                slot.enabled = was_enabled;
+            } else {
+                n.settings.rules.push(rule);
+            }
+        });
+        // If the user typed a brand-new folder name, create it on the server right away so
+        // it appears in the sidebar immediately.
+        if let Some(folder_name) = move_to_label {
+            let owner = self.owner.clone();
+            owner.update(cx, |n, cx| {
+                n.ensure_rule_folder(target_account, folder_name, cx);
+            });
+        }
+        self.clear_rule_form(cx);
+    }
+
     fn rules_tab(&mut self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let n = self.owner.read(cx);
         let accounts: Vec<(String, String)> = n
@@ -7377,13 +7442,25 @@ impl SettingsWindow {
             .map(|a| (a.id.clone(), a.email.clone()))
             .collect();
         let rules = n.settings.rules.clone();
-        let folder_suggestions: Vec<String> = n
-            .labels
-            .iter()
-            .map(|l| l.name.clone())
-            .take(8)
-            .collect();
+        let mut available_folders: Vec<String> = match self.rule_account.as_deref() {
+            Some(acc_id) if !acc_id.is_empty() => n
+                .labels_of(acc_id)
+                .iter()
+                .map(|l| l.name.clone())
+                .collect(),
+            _ => {
+                let mut all: Vec<String> =
+                    n.every_labels.iter().map(|l| l.name.clone()).collect();
+                if all.is_empty() {
+                    all = n.labels.iter().map(|l| l.name.clone()).collect();
+                }
+                all
+            }
+        };
+        available_folders.sort_by_key(|s| s.to_lowercase());
+        available_folders.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         let hover = t.hover;
+        let is_editing = self.rule_editing.is_some();
 
         let input_box = |input: Entity<TextInput>, t: &Theme| {
             div()
@@ -7538,14 +7615,19 @@ impl SettingsWindow {
                             })),
                     )
                     .child(
-                        chip("rule-act-read", "Прочитано", self.rule_mark_read && !self.rule_trash, t)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.rule_mark_read = !this.rule_mark_read;
-                                if this.rule_mark_read {
-                                    this.rule_trash = false;
-                                }
-                                cx.notify();
-                            })),
+                        chip(
+                            "rule-act-read",
+                            "Пометить прочитанным",
+                            self.rule_mark_read && !self.rule_trash,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.rule_mark_read = !this.rule_mark_read;
+                            if this.rule_mark_read {
+                                this.rule_trash = false;
+                            }
+                            cx.notify();
+                        })),
                     )
                     .child(
                         chip("rule-act-star", "Звезда", self.rule_star && !self.rule_trash, t)
@@ -7572,40 +7654,91 @@ impl SettingsWindow {
                     ),
             )
             .when(self.rule_move && !self.rule_trash, |d| {
-                d.child(input_box(self.rule_folder.clone(), t))
-                    .when(!folder_suggestions.is_empty(), |d| {
-                        d.child(
+                let open = self.rule_folder_open;
+                let count = available_folders.len();
+                let btn_label: SharedString = if open {
+                    "Скрыть папки ▴".into()
+                } else {
+                    format!("Выбрать папку ({count}) ▾").into()
+                };
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(dp(6.))
+                        .child(div().flex_1().child(input_box(self.rule_folder.clone(), t)))
+                        .child(
                             div()
+                                .id("rule-folder-dropdown-btn")
+                                .h(dp(32.))
+                                .px(dp(10.))
+                                .rounded(dp(8.))
+                                .bg(t.surface)
+                                .border_1()
+                                .border_color(if open { t.violet } else { t.border })
+                                .hover(move |s| s.bg(hover))
+                                .cursor_pointer()
                                 .flex()
-                                .flex_wrap()
-                                .gap(dp(5.))
-                                .children(folder_suggestions.into_iter().enumerate().map(
-                                    |(i, name)| {
-                                        let pick = name.clone();
-                                        let label: SharedString = name.into();
-                                        div()
-                                            .id(("rule-folder-pick", i))
-                                            .px(dp(8.))
-                                            .h(dp(22.))
-                                            .rounded(dp(6.))
-                                            .bg(t.hover)
-                                            .hover(move |s| s.bg(t.selected))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .text_size(dp(11.))
-                                            .text_color(t.text2)
-                                            .child(label)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.rule_folder.update(cx, |inp, cx| {
-                                                    inp.set(pick.clone(), usize::MAX, cx)
-                                                });
-                                                cx.notify();
-                                            }))
-                                    },
-                                )),
-                        )
-                    })
+                                .items_center()
+                                .text_size(dp(12.))
+                                .text_color(if open { t.violet } else { t.text2 })
+                                .child(btn_label)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.rule_folder_open = !this.rule_folder_open;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .when(open, |d| {
+                    d.child(
+                        div()
+                            .id("rule-folder-dropdown-list")
+                            .w_full()
+                            .max_h(dp(180.))
+                            .overflow_y_scroll()
+                            .rounded(dp(8.))
+                            .bg(t.surface)
+                            .border_1()
+                            .border_color(t.border_strong)
+                            .py(dp(4.))
+                            .flex()
+                            .flex_col()
+                            .when(available_folders.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .px(dp(10.))
+                                        .py(dp(6.))
+                                        .text_size(dp(12.))
+                                        .text_color(t.text3)
+                                        .child("Папок пока нет — введите новое название выше, папка создастся автоматически"),
+                                )
+                            })
+                            .children(available_folders.into_iter().enumerate().map(|(i, name)| {
+                                let pick = name.clone();
+                                let label: SharedString = name.into();
+                                div()
+                                    .id(("rule-folder-pick", i))
+                                    .px(dp(10.))
+                                    .py(dp(6.))
+                                    .hover(move |s| s.bg(hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(dp(8.))
+                                    .text_size(dp(12.5))
+                                    .text_color(t.text)
+                                    .child(icon("folder", 13., t.text3))
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.rule_folder.update(cx, |inp, cx| {
+                                            inp.set(pick.clone(), usize::MAX, cx)
+                                        });
+                                        this.rule_folder_open = false;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                })
             })
             .children(self.rule_error.clone().map(|err| {
                 div()
@@ -7620,10 +7753,35 @@ impl SettingsWindow {
                     .justify_between()
                     .pt(dp(2.))
                     .child(
-                        button(t, ButtonKind::Primary, "Добавить правило", None)
-                            .id("rule-add-btn")
-                            .press_soft()
-                            .on_click(cx.listener(|this, _, _, cx| this.add_rule(cx))),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(dp(6.))
+                            .child(
+                                button(
+                                    t,
+                                    ButtonKind::Primary,
+                                    if is_editing {
+                                        "Сохранить"
+                                    } else {
+                                        "Добавить правило"
+                                    },
+                                    None,
+                                )
+                                .id("rule-add-btn")
+                                .press_soft()
+                                .on_click(cx.listener(|this, _, _, cx| this.save_rule(cx))),
+                            )
+                            .when(is_editing, |d| {
+                                d.child(
+                                    button(t, ButtonKind::Secondary, "Отмена", None)
+                                        .id("rule-cancel-edit-btn")
+                                        .press_soft()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_rule_form(cx)
+                                        })),
+                                )
+                            }),
                     )
                     .when(!rules.is_empty(), |d| {
                         let owner = self.owner.clone();
@@ -7653,7 +7811,9 @@ impl SettingsWindow {
             for (i, rule) in rules.into_iter().enumerate() {
                 let rule_id = rule.id.clone();
                 let del_id = rule.id.clone();
+                let edit_rule = rule.clone();
                 let enabled = rule.enabled;
+                let editing_this = self.rule_editing.as_deref() == Some(rule.id.as_str());
                 let acc_label = rule
                     .account_id
                     .as_deref()
@@ -7670,7 +7830,7 @@ impl SettingsWindow {
                         div()
                             .flex()
                             .items_center()
-                            .gap(dp(8.))
+                            .gap(dp(6.))
                             .child(
                                 switch(t, enabled)
                                     .id(("rule-toggle", i))
@@ -7688,6 +7848,25 @@ impl SettingsWindow {
                             )
                             .child(
                                 div()
+                                    .id(("rule-edit", i))
+                                    .size(dp(26.))
+                                    .rounded(dp(6.))
+                                    .when(editing_this, |d| d.bg(t.violet.opacity(0.14)))
+                                    .hover(move |s| s.bg(hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(dp(13.))
+                                    .text_color(if editing_this { t.violet } else { t.text2 })
+                                    .tooltip(tip(t.dark, "Редактировать правило", ""))
+                                    .child("✎")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_edit_rule(edit_rule.clone(), cx);
+                                    })),
+                            )
+                            .child(
+                                div()
                                     .id(("rule-del", i))
                                     .size(dp(26.))
                                     .rounded(dp(6.))
@@ -7698,9 +7877,13 @@ impl SettingsWindow {
                                     .justify_center()
                                     .text_size(dp(14.))
                                     .text_color(t.text3)
+                                    .tooltip(tip(t.dark, "Удалить правило", ""))
                                     .child("×")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let id = del_id.clone();
+                                        if this.rule_editing.as_deref() == Some(id.as_str()) {
+                                            this.clear_rule_form(cx);
+                                        }
                                         this.set(cx, move |n| {
                                             n.settings.rules.retain(|r| r.id != id);
                                         });
@@ -7713,7 +7896,15 @@ impl SettingsWindow {
         }
 
         vec![
-            group(t, Some("Новое правило"), vec![create_card]),
+            group(
+                t,
+                Some(if is_editing {
+                    "Редактирование правила"
+                } else {
+                    "Новое правило"
+                }),
+                vec![create_card],
+            ),
             group(t, Some("Активные правила"), list_rows),
         ]
     }
