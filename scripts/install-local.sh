@@ -30,6 +30,9 @@ killall nimbra 2>/dev/null || true
 sleep 0.3
 rm -rf /Applications/Nimbra.app
 cp -R target/bundle/Nimbra.app /Applications/Nimbra.app
+# Remove the duplicate bundle in target/bundle so macOS LaunchServices maps
+# notification/calendar permissions unambiguously to /Applications/Nimbra.app.
+rm -rf target/bundle/Nimbra.app
 echo "Installed /Applications/Nimbra.app"
 
 if [ "$CLEAN_ALL" -eq 1 ]; then

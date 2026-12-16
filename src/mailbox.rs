@@ -1706,8 +1706,9 @@ impl Nimbra {
                         return;
                     }
                     for (mail, face) in summaries.iter().zip(&faces) {
+                        let note_id = format!("acct:{account}:{}", mail.id);
                         crate::notify::show_from(
-                            &format!("acct:{account}:{}", mail.id),
+                            &note_id,
                             &mail.sender,
                             &mail.subject,
                             this.settings.notify_sound,
@@ -1717,6 +1718,15 @@ impl Nimbra {
                                 picture: face.as_deref(),
                             }),
                         );
+                        if !crate::notify::alerts_allowed() {
+                            crate::notify::show_mail_fallback(
+                                note_id,
+                                mail.sender.to_string(),
+                                mail.subject.to_string(),
+                                this.settings.notify_sound,
+                                cx,
+                            );
+                        }
                     }
                     if extra > 0 {
                         crate::notify::show(
@@ -1917,8 +1927,9 @@ impl Nimbra {
                         this.arrived(&id, rows, cx);
                         if this.settings.notifications {
                             for (mail, face) in summaries.iter().zip(&faces) {
+                                let note_id = format!("acct:{id}:{}", mail.id);
                                 crate::notify::show_from(
-                                    &format!("acct:{id}:{}", mail.id),
+                                    &note_id,
                                     &mail.sender,
                                     &mail.subject,
                                     this.settings.notify_sound,
@@ -1928,6 +1939,15 @@ impl Nimbra {
                                         picture: face.as_deref(),
                                     }),
                                 );
+                                if !crate::notify::alerts_allowed() {
+                                    crate::notify::show_mail_fallback(
+                                        note_id,
+                                        mail.sender.to_string(),
+                                        mail.subject.to_string(),
+                                        this.settings.notify_sound,
+                                        cx,
+                                    );
+                                }
                             }
                             // Back from a snooze, as when the account is the one shown.
                             for item in &woken {

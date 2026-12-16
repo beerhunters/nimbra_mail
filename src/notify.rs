@@ -662,6 +662,207 @@ fn mail_sound() -> Option<&'static str> {
     installed.then_some(INSTALLED_SOUND)
 }
 
+/// Opens macOS System Settings directly on the Notifications pane.
+pub fn open_system_settings() {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("/usr/bin/open")
+        .arg("x-apple.systempreferences:com.apple.Notifications-Settings.extension")
+        .spawn();
+}
+
+/// Sends a test notification right now (and shows the built-in fallback banner if macOS
+/// currently blocks `UNUserNotificationCenter`).
+pub fn send_test(sound: bool, cx: &mut gpui::App) {
+    refresh_settings();
+    show(
+        "test",
+        "Nimbra",
+        "Тестовое уведомление — пуши работают!",
+        sound,
+    );
+    if !alerts_allowed() {
+        show_mail_fallback(
+            "test".to_string(),
+            "Nimbra".to_string(),
+            "Уведомления macOS отключены — показан резервный баннер".to_string(),
+            sound,
+            cx,
+        );
+    }
+}
+
+/// Built-in floating top-right banner used as a fallback when macOS blocks
+/// `UNUserNotificationCenter` (`alerts_allowed() == false`). Clicking opens the thread.
+pub fn show_mail_fallback(
+    id: String,
+    title: String,
+    body: String,
+    sound: bool,
+    cx: &mut gpui::App,
+) {
+    use gpui::{
+        AppContext as _, InteractiveElement, IntoElement, ParentElement, Render,
+        StatefulInteractiveElement, Styled, Window, WindowBounds, WindowKind, WindowOptions, div,
+        point, px, size,
+    };
+
+    if sound {
+        preview_sound();
+    }
+
+    const CARD_W: f32 = 340.;
+    const CARD_H: f32 = 82.;
+    const MARGIN: f32 = 14.;
+    let win_w = CARD_W + MARGIN * 2.;
+    let win_h = CARD_H + MARGIN * 2.;
+    let display = cx.primary_display();
+    let (display_id, origin) = match display {
+        Some(d) => {
+            let b = d.bounds();
+            let x = b.origin.x + b.size.width - px(win_w) - px(12.);
+            let y = b.origin.y + px(36.);
+            (Some(d.id()), point(x, y))
+        }
+        None => (None, point(px(40.), px(40.))),
+    };
+    let bounds = gpui::Bounds {
+        origin,
+        size: size(px(win_w), px(win_h)),
+    };
+
+    struct FallbackBanner {
+        id: String,
+        title: SharedString,
+        body: SharedString,
+    }
+
+    impl Render for FallbackBanner {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let dark = matches!(
+                window.appearance(),
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+            );
+            let t = crate::theme::Theme::of(dark);
+            let note_id = self.id.clone();
+            div()
+                .size_full()
+                .p(px(MARGIN))
+                .font_family(crate::theme::SANS)
+                .child(
+                    div()
+                        .id("mail-fallback-banner")
+                        .w(px(CARD_W))
+                        .h(px(CARD_H))
+                        .rounded(px(12.))
+                        .bg(t.raised)
+                        .border_1()
+                        .border_color(t.border_strong)
+                        .shadow_lg()
+                        .px(px(14.))
+                        .py(px(10.))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap(px(3.))
+                        .on_click(cx.listener(move |_, _, window, _| {
+                            if let Some(a) = about(&note_id) {
+                                crate::integration::post(crate::integration::Event::Notification {
+                                    account: a.account,
+                                    thread: a.thread,
+                                    action: NoteAction::Open,
+                                });
+                            }
+                            window.remove_window();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(13.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.text)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(self.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(t.violet)
+                                        .child("Nimbra"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.text2)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(self.body.clone()),
+                        ),
+                )
+        }
+    }
+
+    let _ = cx.open_window_sync(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            kind: WindowKind::PopUp,
+            display_id,
+            focus: false,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: gpui::WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        },
+        |window, cx| {
+            crate::blur::no_window_shadow(window);
+            #[cfg(target_os = "macos")]
+            #[allow(unexpected_cfgs)]
+            if let Some(ns_window) = crate::appkit::ns_window(window) {
+                use objc::{msg_send, sel, sel_impl};
+                const LEVEL: isize = 25;
+                const BEHAVIOR: usize = (1 << 0) | (1 << 8);
+                unsafe {
+                    let _: () = msg_send![ns_window, setLevel: LEVEL];
+                    let _: () = msg_send![ns_window, setCollectionBehavior: BEHAVIOR];
+                }
+            }
+            cx.new(|cx| {
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(7))
+                        .await;
+                    let _ = this.update_in(cx, |_, window, _| {
+                        window.remove_window();
+                    });
+                })
+                .detach();
+                FallbackBanner {
+                    id,
+                    title: title.into(),
+                    body: body.into(),
+                }
+            })
+        },
+    );
+}
+
 /// Shows a notification. `id` identifies it (see the module), so the same thread never
 /// stacks up twice; `sound` plays Nimbra's mail sound with it.
 pub fn show(id: &str, title: &str, body: &str, sound: bool) {

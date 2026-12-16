@@ -1523,8 +1523,14 @@ impl Client {
 
     /// Incremental sync of Inbox via `SyncFolderItems`, returning ConversationId thread keys.
     fn sync_inbox_changes(&self, state: &str) -> Result<(String, Vec<String>, Vec<String>)> {
-        let body = format!(
-            r#"<m:SyncFolderItems>
+        let mut cur_state = state.to_string();
+        let mut seen_threads = HashSet::new();
+        let mut threads = Vec::new();
+        let mut new_unread = Vec::new();
+
+        for _ in 0..5 {
+            let body = format!(
+                r#"<m:SyncFolderItems>
   <m:ItemShape>
     <t:BaseShape>IdOnly</t:BaseShape>
     <t:AdditionalProperties>
@@ -1536,66 +1542,82 @@ impl Client {
   <m:SyncState>{}</m:SyncState>
   <m:MaxChangesReturned>100</m:MaxChangesReturned>
 </m:SyncFolderItems>"#,
-            xml_escape(state)
-        );
-        let xml = self.soap(&body)?;
-        check_soap_ok(&xml)?;
-        let doc = roxmltree::Document::parse(&xml)?;
-        let latest = doc
-            .descendants()
-            .find(|n| n.has_tag_name("SyncState"))
-            .and_then(|n| n.text())
-            .unwrap_or(state)
-            .to_string();
+                xml_escape(&cur_state)
+            );
+            let xml = self.soap(&body)?;
+            if let Err(err) = check_soap_ok(&xml) {
+                if xml.contains("ErrorInvalidSyncStateData") {
+                    eprintln!("nimbra: EWS sync state expired, resetting to inbox tip");
+                    let fresh_tip = self.sync_inbox_to_tip()?;
+                    return Ok((fresh_tip, threads, new_unread));
+                }
+                return Err(err);
+            }
+            let doc = roxmltree::Document::parse(&xml)?;
+            let next_state = doc
+                .descendants()
+                .find(|n| n.has_tag_name("SyncState"))
+                .and_then(|n| n.text())
+                .unwrap_or(&cur_state)
+                .to_string();
 
-        let mut seen_threads = HashSet::new();
-        let mut threads = Vec::new();
-        let mut new_unread = Vec::new();
-        for change in doc.descendants() {
-            if change.has_tag_name("Create") {
-                if let Some(msg) = change.children().find(|c| is_mail_node(*c)) {
-                    let key = conversation_key(msg).or_else(|| item_id(msg));
-                    if let Some(key) = key {
-                        let unread = child_text(msg, "IsRead")
-                            .is_some_and(|v| v.eq_ignore_ascii_case("false"));
-                        if seen_threads.insert(key.clone()) {
-                            threads.push(key.clone());
-                        }
-                        if unread && !new_unread.contains(&key) {
-                            new_unread.push(key);
+            for change in doc.descendants() {
+                if change.has_tag_name("Create") {
+                    if let Some(msg) = change.children().find(|c| is_mail_node(*c)) {
+                        let key = conversation_key(msg).or_else(|| item_id(msg));
+                        if let Some(key) = key {
+                            let unread = child_text(msg, "IsRead")
+                                .is_some_and(|v| v.eq_ignore_ascii_case("false"));
+                            if seen_threads.insert(key.clone()) {
+                                threads.push(key.clone());
+                            }
+                            if unread && !new_unread.contains(&key) {
+                                new_unread.push(key);
+                            }
                         }
                     }
-                }
-            } else if change.has_tag_name("Update") || change.has_tag_name("ReadFlagChange") {
-                let key = change
-                    .children()
-                    .find(|c| is_mail_node(*c))
-                    .and_then(conversation_key)
-                    .or_else(|| {
-                        change
-                            .descendants()
-                            .find(|c| c.has_tag_name("ItemId"))
-                            .and_then(|c| c.attribute("Id"))
-                            .map(str::to_string)
-                    });
-                if let Some(key) = key
-                    && seen_threads.insert(key.clone())
-                {
-                    threads.push(key);
-                }
-            } else if change.has_tag_name("Delete") {
-                if let Some(id) = change
-                    .descendants()
-                    .find(|c| c.has_tag_name("ItemId"))
-                    .and_then(|c| c.attribute("Id"))
-                    .map(str::to_string)
-                    && seen_threads.insert(id.clone())
-                {
-                    threads.push(id);
+                } else if change.has_tag_name("Update") || change.has_tag_name("ReadFlagChange") {
+                    let key = change
+                        .children()
+                        .find(|c| is_mail_node(*c))
+                        .and_then(conversation_key)
+                        .or_else(|| {
+                            change
+                                .descendants()
+                                .find(|c| c.has_tag_name("ItemId"))
+                                .and_then(|c| c.attribute("Id"))
+                                .map(str::to_string)
+                        });
+                    if let Some(key) = key
+                        && seen_threads.insert(key.clone())
+                    {
+                        threads.push(key);
+                    }
+                } else if change.has_tag_name("Delete") {
+                    if let Some(id) = change
+                        .descendants()
+                        .find(|c| c.has_tag_name("ItemId"))
+                        .and_then(|c| c.attribute("Id"))
+                        .map(str::to_string)
+                        && seen_threads.insert(id.clone())
+                    {
+                        threads.push(id);
+                    }
                 }
             }
+
+            let includes_last = doc
+                .descendants()
+                .find(|n| n.has_tag_name("IncludesLastItemInRange"))
+                .and_then(|n| n.text())
+                .is_none_or(|v| v.eq_ignore_ascii_case("true"));
+            if includes_last || next_state == cur_state {
+                cur_state = next_state;
+                break;
+            }
+            cur_state = next_state;
         }
-        Ok((latest, threads, new_unread))
+        Ok((cur_state, threads, new_unread))
     }
 }
 

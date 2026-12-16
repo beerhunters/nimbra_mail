@@ -7210,12 +7210,41 @@ impl SettingsWindow {
                 }
             })
             .collect();
+        let alerts_ok = crate::notify::alerts_allowed();
+        let test_row = row(
+            t,
+            "Проверка уведомлений",
+            if alerts_ok {
+                "Отправить тестовое уведомление в macOS"
+            } else {
+                "В macOS уведомления отключены — будет показан резервный баннер"
+            },
+            div()
+                .flex()
+                .items_center()
+                .gap(dp(6.))
+                .when(!alerts_ok, |d| {
+                    d.child(
+                        button(t, ButtonKind::Secondary, "Настройки macOS", None)
+                            .id("open-macos-notify-settings")
+                            .press_soft()
+                            .on_click(|_, _, _| crate::notify::open_system_settings()),
+                    )
+                })
+                .child(
+                    button(t, ButtonKind::Secondary, "Проверить", None)
+                        .id("test-notification")
+                        .press_soft()
+                        .on_click(move |_, _, cx| crate::notify::send_test(sound, cx)),
+                ),
+        );
         vec![
             group(
                 t,
                 None,
                 vec![
                     notify_row,
+                    test_row,
                     about_row,
                     sound_row,
                     pictures_row,
