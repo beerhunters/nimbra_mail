@@ -149,6 +149,9 @@ pub struct Settings {
     /// then label id, a `#rrggbb` (`label_colors`). Read and change them through
     /// `label_color` and `set_label_color`.
     pub label_colors: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    /// User-defined automatic mail rules (filters) applied to incoming inbox mail.
+    #[serde(default)]
+    pub rules: Vec<crate::rules::MailRule>,
 }
 
 /// One source of sender pictures, as kept: its id (`avatars::Source::id`) and whether it is
@@ -881,6 +884,7 @@ impl Default for Settings {
             row_buttons: vec![RowButton::Done, RowButton::Snooze, RowButton::Remind],
             secure_dns: true,
             label_colors: Default::default(),
+            rules: Vec::new(),
         }
     }
 }

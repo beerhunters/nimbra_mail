@@ -1677,21 +1677,38 @@ impl Nimbra {
                 if fresh.is_empty() && filed.is_empty() {
                     continue;
                 }
-                let pictures = this
-                    .update(cx, |this, _| this.notification_pictures())
-                    .ok()
-                    .flatten();
-                // Blocked senders' mail is moved away first, and never notifies.
-                let (fresh, summaries) = cx
+                let (pictures, rules) = this
+                    .update(cx, |this, _| {
+                        (this.notification_pictures(), this.settings.rules.clone())
+                    })
+                    .unwrap_or_default();
+                let account_for_rules = account.clone();
+                // User rules and blocked senders' mail are moved away first, and never notify.
+                let (fresh, summaries, matched_rules) = cx
                     .background_executor()
                     .spawn(async move {
+                        let (fresh, matched_rules) = nimbra_core::rules::apply_to_incoming(
+                            &*client,
+                            &account_for_rules,
+                            fresh,
+                            &rules,
+                        );
+                        if matched_rules > 0 {
+                            eprintln!("nimbra: rules matched {matched_rules} incoming thread(s)");
+                        }
                         // Sender and subject for the first few; the rest are summed up.
                         let news = news_of(&*client, store.as_deref(), &fresh, filed, notify_filed);
                         let rows = arrivals(&*client, &news, &fresh);
                         let faces = faces_of(&news.named, pictures.as_ref());
-                        (news.fresh, (news.named, rows, faces))
+                        (news.fresh, (news.named, rows, faces), matched_rules)
                     })
                     .await;
+                if matched_rules > 0 {
+                    let _ = this.update(cx, |this, cx| {
+                        this.sync_owed = true;
+                        this.refresh(cx);
+                    });
+                }
                 if fresh.is_empty() {
                     continue;
                 }
@@ -1741,6 +1758,65 @@ impl Nimbra {
                 })
                 .ok();
             }
+        })
+        .detach();
+    }
+
+    /// Applies all active user rules to the current Inbox of every connected account.
+    pub(super) fn apply_rules_now(&mut self, cx: &mut Context<Self>) {
+        let rules = self.settings.rules.clone();
+        if !rules
+            .iter()
+            .any(|r| r.enabled && r.has_condition() && r.has_action())
+        {
+            self.notice = Some("Нет активных правил для применения".into());
+            cx.notify();
+            return;
+        }
+        let mut clients: Vec<(String, Arc<mail::Client>)> = Vec::new();
+        if let Some(client) = &self.connection {
+            clients.push((self.account_id.clone(), client.clone()));
+        }
+        for (id, client) in &self.others {
+            if !clients.iter().any(|(seen, _)| seen == id) {
+                clients.push((id.clone(), client.clone()));
+            }
+        }
+        if clients.is_empty() {
+            self.notice = Some("Нет подключённых аккаунтов".into());
+            cx.notify();
+            return;
+        }
+        self.notice = Some("Применяю правила к входящим…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let total = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut total = 0usize;
+                    for (acc_id, client) in clients {
+                        match nimbra_core::rules::apply_to_inbox(&*client, &acc_id, &rules, 50) {
+                            Ok(n) => total += n,
+                            Err(err) => {
+                                eprintln!("nimbra: apply rules for {acc_id} failed: {err}")
+                            }
+                        }
+                    }
+                    total
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice = Some(if total == 0 {
+                    "Подходящих писем во Входящих не найдено".into()
+                } else {
+                    format!("Правила применены: обработано {total} писем").into()
+                });
+                if total > 0 {
+                    this.refresh(cx);
+                } else {
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -1813,15 +1889,22 @@ impl Nimbra {
                         .update(cx, |this, _| this.notification_pictures())
                         .ok()
                         .flatten();
-                    let (screen_filed, notify_filed) = this
-                        .update(cx, |this, _| (this.screens_filed(), this.notifies_filed()))
+                    let (screen_filed, notify_filed, rules) = this
+                        .update(cx, |this, _| {
+                            (
+                                this.screens_filed(),
+                                this.notifies_filed(),
+                                this.settings.rules.clone(),
+                            )
+                        })
                         .unwrap_or_default();
+                    let id_for_rules = id.clone();
                     client.watch_elsewhere(notify_filed);
                     let checked = cx
                         .background_executor()
                         .spawn(async move {
                             let swept = from.is_none();
-                            let (at, fresh, filed, changed) = match from {
+                            let (at, fresh, filed, mut changed) = match from {
                                 None => (client.profile()?.1, Vec::new(), Vec::new(), false),
                                 Some(from) => match client.history(&from) {
                                     Ok(changes) => (
@@ -1840,6 +1923,18 @@ impl Nimbra {
                                     Err(error) => return Err(error),
                                 },
                             };
+                            let (fresh, matched_rules) = nimbra_core::rules::apply_to_incoming(
+                                &*client,
+                                &id_for_rules,
+                                fresh,
+                                &rules,
+                            );
+                            if matched_rules > 0 {
+                                changed = true;
+                                eprintln!(
+                                    "nimbra: rules matched {matched_rules} incoming thread(s)"
+                                );
+                            }
                             // Its labels as its store last kept them, when not listed this
                             // session (`refresh_every_labels`).
                             let labels = labels.filter(|l| !l.is_empty()).unwrap_or_else(|| {

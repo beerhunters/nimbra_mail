@@ -68,6 +68,7 @@ const SCREENS: &[(&str, Tab)] = &[
     ("settings-composing-html", Tab::Composing),
     ("settings-composing-preview", Tab::Composing),
     ("settings-notifications", Tab::Notifications),
+    ("settings-rules", Tab::Rules),
     ("settings-appearance", Tab::Appearance),
     ("settings-privacy", Tab::Privacy),
     ("settings-assistants", Tab::Assistants),
@@ -120,6 +121,7 @@ pub(super) enum Tab {
     Reading,
     Composing,
     Notifications,
+    Rules,
     Privacy,
     Assistants,
     Shortcuts,
@@ -128,13 +130,14 @@ pub(super) enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 11] = [
+    const ALL: [Tab; 12] = [
         Tab::General,
         Tab::Accounts,
         Tab::Appearance,
         Tab::Reading,
         Tab::Composing,
         Tab::Notifications,
+        Tab::Rules,
         Tab::Privacy,
         Tab::Assistants,
         Tab::Shortcuts,
@@ -150,6 +153,7 @@ impl Tab {
             Tab::Reading => t!("settings-tab-reading"),
             Tab::Composing => t!("settings-tab-composing"),
             Tab::Notifications => t!("settings-tab-notifications"),
+            Tab::Rules => "Правила".into(),
             Tab::Privacy => t!("settings-tab-privacy"),
             Tab::Assistants => t!("settings-tab-assistants"),
             Tab::Shortcuts => t!("settings-tab-shortcuts"),
@@ -166,6 +170,7 @@ impl Tab {
             Tab::Reading => "mail",
             Tab::Composing => "draft",
             Tab::Notifications => "bell",
+            Tab::Rules => "folder-input",
             Tab::Privacy => "lock",
             Tab::Assistants => "link",
             Tab::Shortcuts => "list",
@@ -350,6 +355,18 @@ pub(super) struct SettingsWindow {
     record: Option<Record>,
     /// Shortcuts: the field that finds actions by name.
     sc_search: Entity<TextInput>,
+    /// Rules tab draft fields.
+    rule_from: Entity<TextInput>,
+    rule_subject: Entity<TextInput>,
+    rule_snippet: Entity<TextInput>,
+    rule_folder: Entity<TextInput>,
+    rule_account: Option<String>,
+    rule_archive: bool,
+    rule_move: bool,
+    rule_mark_read: bool,
+    rule_star: bool,
+    rule_trash: bool,
+    rule_error: Option<SharedString>,
     record_focus: FocusHandle,
     /// The shortcut whose key was typed last, whose field has the keyboard after.
     last_record: Option<&'static str>,
@@ -402,6 +419,10 @@ impl SettingsWindow {
         let alias_address = field(cx, || "name@domain".into());
         let alias_name = field(cx, || t!("settings-alias-name-placeholder"));
         let custom_hex = field(cx, || "#6e5cf6".into());
+        let rule_from = field(cx, || "Отправитель или домен (например, @jira.ru)".into());
+        let rule_subject = field(cx, || "Слово в теме письма (например, Отчёт)".into());
+        let rule_snippet = field(cx, || "Слово в тексте письма (необязательно)".into());
+        let rule_folder = field(cx, || "Название папки (например, Отчёты)".into());
         let sidebar_focus = cx.focus_handle().tab_stop(true);
         let mut subscriptions = subscriptions;
         let record_focus = cx.focus_handle();
@@ -520,6 +541,17 @@ impl SettingsWindow {
             custom_role: 0,
             custom_hex,
             custom_hex_for: None,
+            rule_from,
+            rule_subject,
+            rule_snippet,
+            rule_folder,
+            rule_account: None,
+            rule_archive: true,
+            rule_move: false,
+            rule_mark_read: false,
+            rule_star: false,
+            rule_trash: false,
+            rule_error: None,
             room: f32::MAX,
             single: false,
             listing: false,
@@ -1294,6 +1326,7 @@ impl Render for SettingsWindow {
             Tab::Reading => self.reading(&t, cx),
             Tab::Composing => self.composing(&t, cx),
             Tab::Notifications => self.notifications(&t, cx),
+            Tab::Rules => self.rules_tab(&t, cx),
             Tab::Privacy => self.privacy(&t, cx),
             Tab::Assistants => self.assistants(&t, cx),
             Tab::Shortcuts => self.shortcuts(&t, window, cx),
@@ -7253,6 +7286,435 @@ impl SettingsWindow {
                 ],
             ),
             group(t, Some(&t!("settings-notification-buttons")), buttons),
+        ]
+    }
+
+    pub(super) fn prefill_rule(
+        &mut self,
+        from: String,
+        subject: String,
+        account: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab = Tab::Rules;
+        self.rule_account = account;
+        self.rule_error = None;
+        self.rule_from.update(cx, |i, cx| i.set(from, usize::MAX, cx));
+        self.rule_subject
+            .update(cx, |i, cx| i.set(subject, usize::MAX, cx));
+        self.rule_snippet
+            .update(cx, |i, cx| i.set(String::new(), 0, cx));
+        cx.notify();
+    }
+
+    fn add_rule(&mut self, cx: &mut Context<Self>) {
+        let from = self.rule_from.read(cx).text().trim().to_string();
+        let subject = self.rule_subject.read(cx).text().trim().to_string();
+        let snippet = self.rule_snippet.read(cx).text().trim().to_string();
+        let folder = self.rule_folder.read(cx).text().trim().to_string();
+        let move_to_label = if self.rule_move && !folder.is_empty() {
+            Some(folder)
+        } else {
+            None
+        };
+        let id = format!(
+            "rule-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        let rule = nimbra_core::rules::MailRule {
+            id,
+            name: String::new(),
+            enabled: true,
+            account_id: self.rule_account.clone(),
+            subject_contains: subject,
+            from_contains: from,
+            snippet_contains: snippet,
+            archive: self.rule_archive && !self.rule_move && !self.rule_trash,
+            move_to_label,
+            mark_read: self.rule_mark_read && !self.rule_trash,
+            star: self.rule_star && !self.rule_trash,
+            trash: self.rule_trash,
+        };
+        if !rule.has_condition() {
+            self.rule_error = Some("Укажите хотя бы одно условие (отправитель, тема или текст)".into());
+            cx.notify();
+            return;
+        }
+        if !rule.has_action() {
+            self.rule_error = Some(
+                if self.rule_move {
+                    "Укажите название папки для перемещения"
+                } else {
+                    "Выберите хотя бы одно действие"
+                }
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.rule_error = None;
+        self.set(cx, |n| n.settings.rules.push(rule));
+        self.rule_from
+            .update(cx, |i, cx| i.set(String::new(), 0, cx));
+        self.rule_subject
+            .update(cx, |i, cx| i.set(String::new(), 0, cx));
+        self.rule_snippet
+            .update(cx, |i, cx| i.set(String::new(), 0, cx));
+        self.rule_folder
+            .update(cx, |i, cx| i.set(String::new(), 0, cx));
+        cx.notify();
+    }
+
+    fn rules_tab(&mut self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let n = self.owner.read(cx);
+        let accounts: Vec<(String, String)> = n
+            .settings
+            .accounts
+            .iter()
+            .map(|a| (a.id.clone(), a.email.clone()))
+            .collect();
+        let rules = n.settings.rules.clone();
+        let folder_suggestions: Vec<String> = n
+            .labels
+            .iter()
+            .map(|l| l.name.clone())
+            .take(8)
+            .collect();
+        let hover = t.hover;
+
+        let input_box = |input: Entity<TextInput>, t: &Theme| {
+            div()
+                .w_full()
+                .h(dp(32.))
+                .px(dp(10.))
+                .rounded(dp(8.))
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .flex()
+                .items_center()
+                .text_size(dp(13.))
+                .child(input)
+        };
+
+        let chip = |id: &'static str, label: &'static str, active: bool, t: &Theme| {
+            div()
+                .id(id)
+                .px(dp(10.))
+                .h(dp(28.))
+                .rounded(dp(7.))
+                .border_1()
+                .border_color(if active { t.violet } else { t.border })
+                .bg(if active {
+                    t.violet.opacity(0.14)
+                } else {
+                    t.surface
+                })
+                .hover(move |s| if active { s } else { s.bg(hover) })
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .text_size(dp(12.))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active { t.violet } else { t.text2 })
+                .child(label)
+        };
+
+        // Account selector row.
+        let mut acc_pills = vec![
+            div()
+                .id("rule-acc-all")
+                .px(dp(9.))
+                .h(dp(26.))
+                .rounded(dp(7.))
+                .border_1()
+                .border_color(if self.rule_account.is_none() {
+                    t.violet
+                } else {
+                    t.border
+                })
+                .bg(if self.rule_account.is_none() {
+                    t.violet.opacity(0.14)
+                } else {
+                    t.surface
+                })
+                .hover(move |s| s.bg(hover))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .text_size(dp(11.5))
+                .text_color(if self.rule_account.is_none() {
+                    t.violet
+                } else {
+                    t.text2
+                })
+                .child("Все аккаунты")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.rule_account = None;
+                    cx.notify();
+                }))
+                .into_any_element(),
+        ];
+        for (idx, (acc_id, email)) in accounts.iter().enumerate() {
+            let selected = self.rule_account.as_deref() == Some(acc_id.as_str());
+            let id_clone = acc_id.clone();
+            let email_label: SharedString = email.clone().into();
+            acc_pills.push(
+                div()
+                    .id(("rule-acc", idx))
+                    .px(dp(9.))
+                    .h(dp(26.))
+                    .rounded(dp(7.))
+                    .border_1()
+                    .border_color(if selected { t.violet } else { t.border })
+                    .bg(if selected {
+                        t.violet.opacity(0.14)
+                    } else {
+                        t.surface
+                    })
+                    .hover(move |s| s.bg(hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .text_size(dp(11.5))
+                    .text_color(if selected { t.violet } else { t.text2 })
+                    .child(email_label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.rule_account = Some(id_clone.clone());
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        let create_card = div()
+            .p(dp(14.))
+            .flex()
+            .flex_col()
+            .gap(dp(10.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(dp(6.))
+                    .children(acc_pills),
+            )
+            .child(input_box(self.rule_from.clone(), t))
+            .child(input_box(self.rule_subject.clone(), t))
+            .child(input_box(self.rule_snippet.clone(), t))
+            .child(
+                div()
+                    .pt(dp(2.))
+                    .flex()
+                    .flex_wrap()
+                    .gap(dp(6.))
+                    .child(
+                        chip("rule-act-archive", "В архив", self.rule_archive && !self.rule_move && !self.rule_trash, t)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.rule_archive = !this.rule_archive;
+                                if this.rule_archive {
+                                    this.rule_move = false;
+                                    this.rule_trash = false;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        chip("rule-act-move", "В папку", self.rule_move && !self.rule_trash, t)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.rule_move = !this.rule_move;
+                                if this.rule_move {
+                                    this.rule_archive = false;
+                                    this.rule_trash = false;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        chip("rule-act-read", "Прочитано", self.rule_mark_read && !self.rule_trash, t)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.rule_mark_read = !this.rule_mark_read;
+                                if this.rule_mark_read {
+                                    this.rule_trash = false;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        chip("rule-act-star", "Звезда", self.rule_star && !self.rule_trash, t)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.rule_star = !this.rule_star;
+                                if this.rule_star {
+                                    this.rule_trash = false;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        chip("rule-act-trash", "В корзину", self.rule_trash, t)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.rule_trash = !this.rule_trash;
+                                if this.rule_trash {
+                                    this.rule_archive = false;
+                                    this.rule_move = false;
+                                    this.rule_mark_read = false;
+                                    this.rule_star = false;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(self.rule_move && !self.rule_trash, |d| {
+                d.child(input_box(self.rule_folder.clone(), t))
+                    .when(!folder_suggestions.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(dp(5.))
+                                .children(folder_suggestions.into_iter().enumerate().map(
+                                    |(i, name)| {
+                                        let pick = name.clone();
+                                        let label: SharedString = name.into();
+                                        div()
+                                            .id(("rule-folder-pick", i))
+                                            .px(dp(8.))
+                                            .h(dp(22.))
+                                            .rounded(dp(6.))
+                                            .bg(t.hover)
+                                            .hover(move |s| s.bg(t.selected))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(dp(11.))
+                                            .text_color(t.text2)
+                                            .child(label)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.rule_folder.update(cx, |inp, cx| {
+                                                    inp.set(pick.clone(), usize::MAX, cx)
+                                                });
+                                                cx.notify();
+                                            }))
+                                    },
+                                )),
+                        )
+                    })
+            })
+            .children(self.rule_error.clone().map(|err| {
+                div()
+                    .text_size(dp(12.))
+                    .text_color(t.rose)
+                    .child(err)
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt(dp(2.))
+                    .child(
+                        button(t, ButtonKind::Primary, "Добавить правило", None)
+                            .id("rule-add-btn")
+                            .press_soft()
+                            .on_click(cx.listener(|this, _, _, cx| this.add_rule(cx))),
+                    )
+                    .when(!rules.is_empty(), |d| {
+                        let owner = self.owner.clone();
+                        d.child(
+                            button(t, ButtonKind::Secondary, "Применить ко Входящим", None)
+                                .id("rule-apply-now-btn")
+                                .press_soft()
+                                .on_click(move |_, _, cx| {
+                                    owner.update(cx, |n, cx| n.apply_rules_now(cx));
+                                }),
+                        )
+                    }),
+            )
+            .into_any_element();
+
+        let mut list_rows: Vec<AnyElement> = Vec::new();
+        if rules.is_empty() {
+            list_rows.push(
+                div()
+                    .p(dp(16.))
+                    .text_size(dp(12.5))
+                    .text_color(t.text3)
+                    .child("Правил пока нет. Добавьте правило выше — оно будет автоматически срабатывать на новые входящие письма.")
+                    .into_any_element(),
+            );
+        } else {
+            for (i, rule) in rules.into_iter().enumerate() {
+                let rule_id = rule.id.clone();
+                let del_id = rule.id.clone();
+                let enabled = rule.enabled;
+                let acc_label = rule
+                    .account_id
+                    .as_deref()
+                    .and_then(|aid| accounts.iter().find(|(id, _)| id == aid))
+                    .map(|(_, email)| format!(" ({email})"))
+                    .unwrap_or_default();
+                let cond: SharedString = format!("{}{}", rule.describe_condition(), acc_label).into();
+                let act: SharedString = format!("→ {}", rule.describe_action()).into();
+                list_rows.push(
+                    row(
+                        t,
+                        &cond,
+                        &act,
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(dp(8.))
+                            .child(
+                                switch(t, enabled)
+                                    .id(("rule-toggle", i))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let id = rule_id.clone();
+                                        this.set(cx, move |n| {
+                                            if let Some(r) =
+                                                n.settings.rules.iter_mut().find(|r| r.id == id)
+                                            {
+                                                r.enabled = !r.enabled;
+                                            }
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id(("rule-del", i))
+                                    .size(dp(26.))
+                                    .rounded(dp(6.))
+                                    .hover(move |s| s.bg(hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(dp(14.))
+                                    .text_color(t.text3)
+                                    .child("×")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let id = del_id.clone();
+                                        this.set(cx, move |n| {
+                                            n.settings.rules.retain(|r| r.id != id);
+                                        });
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+                );
+            }
+        }
+
+        vec![
+            group(t, Some("Новое правило"), vec![create_card]),
+            group(t, Some("Активные правила"), list_rows),
         ]
     }
 

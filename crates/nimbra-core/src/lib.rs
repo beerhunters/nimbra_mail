@@ -73,6 +73,7 @@ pub mod query;
 pub mod quota;
 pub mod remote_images;
 pub mod rich;
+pub mod rules;
 pub mod scheduled;
 mod secret_store;
 pub mod sending;

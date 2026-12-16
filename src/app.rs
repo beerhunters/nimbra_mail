@@ -3171,6 +3171,57 @@ impl Nimbra {
         self.open_settings_with(tab, account, false, cx);
     }
 
+    /// Opens Settings › Rules pre-filled with the sender and subject of `row`.
+    pub(super) fn open_rule_for_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(mail) = self.mails.get(row) else {
+            return;
+        };
+        let from = mail.sender_address.to_string();
+        let subject = mail.subject.to_string();
+        let account = Some(self.account_of(mail).to_string());
+        self.menu = None;
+        self.palette = false;
+        if let Some(handle) = &self.settings_window
+            && handle
+                .update(cx, |settings, window, cx| {
+                    settings.prefill_rule(from.clone(), subject.clone(), account.clone(), cx);
+                    window.activate_window()
+                })
+                .is_ok()
+        {
+            return;
+        }
+        let owner = cx.entity();
+        let dark = self.dark;
+        cx.defer(move |cx| {
+            let (display_id, bounds) =
+                crate::popup::over_main_window(gpui::size(to_screen(860.), to_screen(620.)), cx);
+            let me = owner.clone();
+            let opened = cx.open_window_sync(
+                gpui::WindowOptions {
+                    window_min_size: Some(gpui::size(to_screen(720.), to_screen(480.))),
+                    ..crate::ui::app_window(
+                        t!("app-settings-window"),
+                        gpui::WindowBounds::Windowed(bounds),
+                        display_id,
+                        16.,
+                    )
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        let mut settings = SettingsWindow::new(owner, dark, cx);
+                        settings.prefill_rule(from, subject, account, cx);
+                        settings
+                    })
+                },
+            );
+            if let Ok(handle) = opened {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                me.update(cx, |this, _| this.settings_window = Some(handle));
+            }
+        });
+    }
+
     /// Settings › Accounts, on `account`'s page.
     pub(super) fn open_account_page(&mut self, account: String, cx: &mut Context<Self>) {
         self.open_settings_with(
