@@ -39,6 +39,9 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Prefix distinguishing Exchange ConversationId thread keys from raw ItemId keys (e.g. drafts).
 const CONV_PREFIX: &str = "conv:";
+/// Prefix for EWS sync states generated after the conversation-dedup fix; older states
+/// trigger a one-time `HistoryExpired` relist in `mailstore` to purge stale duplicate rows.
+const SYNC_STATE_PREFIX: &str = "v2:";
 /// Encrypted store record for subject-merged conversation groups.
 const CONV_GROUPS_KEY: &str = "ews-conv-groups";
 /// How long GAL (`ResolveNames`) answers stay cached in memory.
@@ -157,9 +160,13 @@ pub struct Client {
     system_ids: Mutex<HashMap<String, String>>,
     /// Cached item IDs per conversation thread key (`conv:<ConversationId>`).
     conv_items: Mutex<HashMap<String, Vec<String>>>,
+    /// Reverse lookup: raw EWS `ItemId` -> canonical conversation key (`conv:<PrimaryId>`).
+    item_to_conv: Mutex<HashMap<String, String>>,
     /// When multiple Exchange conversations share the same normalized subject, maps the
     /// primary thread key (`conv:<PrimaryId>`) to all merged raw `ConversationId`s.
     conv_groups: Mutex<HashMap<String, Vec<String>>>,
+    /// Reverse lookup: raw `ConversationId` -> canonical thread key (`conv:<PrimaryId>`).
+    conv_alias: Mutex<HashMap<String, String>>,
     /// Account's encrypted store, for persisting `conv_groups` across restarts.
     store: Mutex<Option<Arc<Store>>>,
     /// In-memory cache of `ResolveNames` (GAL) queries.
@@ -186,7 +193,9 @@ impl Client {
             folders: Mutex::new(None),
             system_ids: Mutex::new(HashMap::new()),
             conv_items: Mutex::new(HashMap::new()),
+            item_to_conv: Mutex::new(HashMap::new()),
             conv_groups: Mutex::new(HashMap::new()),
+            conv_alias: Mutex::new(HashMap::new()),
             store: Mutex::new(None),
             gal_cache: Mutex::new(HashMap::new()),
         }
@@ -501,9 +510,92 @@ impl Client {
         Ok(ids)
     }
 
+    fn canonical_key(&self, key: &str) -> String {
+        if let Some(raw) = key.strip_prefix(CONV_PREFIX) {
+            if let Some(canon) = self
+                .conv_alias
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(raw)
+                .cloned()
+            {
+                return canon;
+            }
+        }
+        key.to_string()
+    }
+
+    fn resolve_items_to_conv_keys(&self, item_ids: &[String]) -> HashMap<String, String> {
+        let mut resolved = HashMap::new();
+        let mut missing = Vec::new();
+        {
+            let map = self
+                .item_to_conv
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for id in item_ids {
+                if let Some(conv_key) = map.get(id) {
+                    resolved.insert(id.clone(), self.canonical_key(conv_key));
+                } else if !missing.contains(id) {
+                    missing.push(id.clone());
+                }
+            }
+        }
+        if missing.is_empty() {
+            return resolved;
+        }
+        for chunk in missing.chunks(50) {
+            let ids_xml = item_ids_xml(chunk);
+            let body = format!(
+                r#"<m:GetItem>
+  <m:ItemShape>
+    <t:BaseShape>IdOnly</t:BaseShape>
+    <t:AdditionalProperties>
+      <t:FieldURI FieldURI="item:ConversationId"/>
+    </t:AdditionalProperties>
+  </m:ItemShape>
+  <m:ItemIds>{ids_xml}</m:ItemIds>
+</m:GetItem>"#
+            );
+            let Ok(xml) = self.soap(&body) else {
+                continue;
+            };
+            let Ok(doc) = roxmltree::Document::parse(&xml) else {
+                continue;
+            };
+            let mut rev = self
+                .item_to_conv
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if rev.len() > 8000 {
+                rev.clear();
+            }
+            for node in doc.descendants().filter(|n| is_mail_node(*n)) {
+                if let (Some(iid), Some(ckey)) = (item_id(node), conversation_key(node)) {
+                    let canon = self.canonical_key(&ckey);
+                    rev.insert(iid.clone(), canon.clone());
+                    resolved.insert(iid, canon);
+                }
+            }
+        }
+        resolved
+    }
+
     fn remember_conv_items(&self, conv_key: &str, ids: Vec<String>) {
         if ids.is_empty() {
             return;
+        }
+        {
+            let mut rev = self
+                .item_to_conv
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if rev.len() > 8000 {
+                rev.clear();
+            }
+            for item in &ids {
+                rev.insert(item.clone(), conv_key.to_string());
+            }
         }
         let mut map = self
             .conv_items
@@ -518,6 +610,15 @@ impl Client {
     fn remember_conv_group(&self, conv_key: &str, raw_conv_ids: Vec<String>) {
         if raw_conv_ids.len() <= 1 {
             return;
+        }
+        {
+            let mut alias = self
+                .conv_alias
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for raw in &raw_conv_ids {
+                alias.insert(raw.clone(), conv_key.to_string());
+            }
         }
         let snapshot = {
             let mut map = self
@@ -630,7 +731,12 @@ impl Client {
                 parsed.push((summary, items));
             }
         }
-        let merged = merge_by_subject(parsed, effective_label);
+        let existing_alias = self
+            .conv_alias
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let merged = merge_by_subject(parsed, effective_label, &existing_alias);
         let mut rows = Vec::with_capacity(merged.len());
         for (summary, items, conv_ids) in merged {
             self.remember_conv_items(&summary.id, items);
@@ -746,7 +852,15 @@ impl Provider for Client {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.item_to_conv
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.conv_groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.conv_alias
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
@@ -759,7 +873,14 @@ impl Provider for Client {
                 .conv_groups
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let mut alias = self
+                .conv_alias
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             for (k, v) in saved {
+                for raw in &v {
+                    alias.insert(raw.clone(), k.clone());
+                }
                 map.entry(k).or_insert(v);
             }
         }
@@ -773,9 +894,14 @@ impl Provider for Client {
                 ..Default::default()
             });
         }
-        let (latest, threads, new_unread_inbox) = self.sync_inbox_changes(start)?;
+        let Some(raw_state) = start.strip_prefix(SYNC_STATE_PREFIX) else {
+            // One-time upgrade from pre-dedup sync states: tell mailstore to relist cleanly
+            // so any old duplicate raw-ItemId rows are purged from the local SQLite cache.
+            return Err(crate::mail::HistoryExpired.into());
+        };
+        let (latest, threads, new_unread_inbox) = self.sync_inbox_changes(raw_state)?;
         Ok(Changes {
-            latest,
+            latest: format!("{SYNC_STATE_PREFIX}{latest}"),
             threads,
             new_unread_inbox,
             new_unread_elsewhere: Vec::new(),
@@ -894,6 +1020,12 @@ impl Provider for Client {
 
     fn summary(&self, id: &str, recipient: bool) -> Result<Summary> {
         if let Some(conv_id) = id.strip_prefix(CONV_PREFIX) {
+            let canon = self.canonical_key(id);
+            if canon != id {
+                // This secondary ConversationId was merged into `canon`; report gone so
+                // mailstore deletes any stale duplicate row under the secondary ID.
+                return Err(DraftGone.into());
+            }
             let conv_ids = self.group_conv_ids(id, conv_id);
             let xml = self.fetch_conversations_items(&conv_ids, "Default")?;
             let doc = roxmltree::Document::parse(&xml)?;
@@ -1518,15 +1650,16 @@ impl Client {
                 break;
             }
         }
-        Ok(state.unwrap_or_default())
+        Ok(format!("{SYNC_STATE_PREFIX}{}", state.unwrap_or_default()))
     }
 
-    /// Incremental sync of Inbox via `SyncFolderItems`, returning ConversationId thread keys.
+    /// Incremental sync of Inbox via `SyncFolderItems`, returning canonical ConversationId thread keys.
     fn sync_inbox_changes(&self, state: &str) -> Result<(String, Vec<String>, Vec<String>)> {
         let mut cur_state = state.to_string();
         let mut seen_threads = HashSet::new();
         let mut threads = Vec::new();
         let mut new_unread = Vec::new();
+        let mut unresolved_items = Vec::new();
 
         for _ in 0..5 {
             let body = format!(
@@ -1549,7 +1682,11 @@ impl Client {
                 if xml.contains("ErrorInvalidSyncStateData") {
                     eprintln!("nimbra: EWS sync state expired, resetting to inbox tip");
                     let fresh_tip = self.sync_inbox_to_tip()?;
-                    return Ok((fresh_tip, threads, new_unread));
+                    let raw = fresh_tip
+                        .strip_prefix(SYNC_STATE_PREFIX)
+                        .unwrap_or(&fresh_tip)
+                        .to_string();
+                    return Ok((raw, threads, new_unread));
                 }
                 return Err(err);
             }
@@ -1564,8 +1701,14 @@ impl Client {
             for change in doc.descendants() {
                 if change.has_tag_name("Create") {
                     if let Some(msg) = change.children().find(|c| is_mail_node(*c)) {
-                        let key = conversation_key(msg).or_else(|| item_id(msg));
-                        if let Some(key) = key {
+                        if let Some(raw_key) = conversation_key(msg) {
+                            let key = self.canonical_key(&raw_key);
+                            if let Some(iid) = item_id(msg) {
+                                self.item_to_conv
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .insert(iid, key.clone());
+                            }
                             let unread = child_text(msg, "IsRead")
                                 .is_some_and(|v| v.eq_ignore_ascii_case("false"));
                             if seen_threads.insert(key.clone()) {
@@ -1574,34 +1717,48 @@ impl Client {
                             if unread && !new_unread.contains(&key) {
                                 new_unread.push(key);
                             }
+                        } else if let Some(iid) = item_id(msg) {
+                            unresolved_items.push(iid);
                         }
                     }
                 } else if change.has_tag_name("Update") || change.has_tag_name("ReadFlagChange") {
-                    let key = change
+                    if let Some(raw_key) = change
                         .children()
                         .find(|c| is_mail_node(*c))
                         .and_then(conversation_key)
-                        .or_else(|| {
-                            change
-                                .descendants()
-                                .find(|c| c.has_tag_name("ItemId"))
-                                .and_then(|c| c.attribute("Id"))
-                                .map(str::to_string)
-                        });
-                    if let Some(key) = key
-                        && seen_threads.insert(key.clone())
                     {
-                        threads.push(key);
-                    }
-                } else if change.has_tag_name("Delete") {
-                    if let Some(id) = change
+                        let key = self.canonical_key(&raw_key);
+                        if seen_threads.insert(key.clone()) {
+                            threads.push(key);
+                        }
+                    } else if let Some(iid) = change
                         .descendants()
                         .find(|c| c.has_tag_name("ItemId"))
                         .and_then(|c| c.attribute("Id"))
                         .map(str::to_string)
-                        && seen_threads.insert(id.clone())
                     {
-                        threads.push(id);
+                        unresolved_items.push(iid);
+                    }
+                } else if change.has_tag_name("Delete") {
+                    if let Some(iid) = change
+                        .descendants()
+                        .find(|c| c.has_tag_name("ItemId"))
+                        .and_then(|c| c.attribute("Id"))
+                    {
+                        // Resolve deleted items via our cached item -> conversation map so we
+                        // refresh the conversation instead of emitting a raw ItemId.
+                        if let Some(conv_key) = self
+                            .item_to_conv
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .get(iid)
+                            .cloned()
+                        {
+                            let key = self.canonical_key(&conv_key);
+                            if seen_threads.insert(key.clone()) {
+                                threads.push(key);
+                            }
+                        }
                     }
                 }
             }
@@ -1616,6 +1773,15 @@ impl Client {
                 break;
             }
             cur_state = next_state;
+        }
+
+        if !unresolved_items.is_empty() {
+            let resolved = self.resolve_items_to_conv_keys(&unresolved_items);
+            for (_, conv_key) in resolved {
+                if seen_threads.insert(conv_key.clone()) {
+                    threads.push(conv_key);
+                }
+            }
         }
         Ok((cur_state, threads, new_unread))
     }
@@ -1822,24 +1988,37 @@ fn normalize_subject(subject: &str) -> String {
 }
 
 /// Merges conversations with the same non-empty normalized subject into one thread row,
-/// preserving the newest conversation's primary ID while combining item IDs and raw ConversationIds.
+/// preferring any already-established canonical primary ID from `existing_alias` so merged
+/// threads keep a stable ID across syncs instead of duplicating in `mailstore`.
 fn merge_by_subject(
     rows: Vec<(Summary, Vec<String>)>,
     effective_label: &str,
+    existing_alias: &HashMap<String, String>,
 ) -> Vec<(Summary, Vec<String>, Vec<String>)> {
     let mut out: Vec<(Summary, Vec<String>, Vec<String>)> = Vec::with_capacity(rows.len());
     let mut by_subj: HashMap<String, usize> = HashMap::new();
-    for (summary, items) in rows {
+    for (mut summary, items) in rows {
         let raw_conv = summary
             .id
             .strip_prefix(CONV_PREFIX)
             .unwrap_or(&summary.id)
             .to_string();
+        let stable_id = existing_alias.get(&raw_conv).cloned();
         let norm = normalize_subject(&summary.subject);
         if !norm.is_empty()
             && let Some(&idx) = by_subj.get(&norm)
         {
             let (target, target_items, target_convs) = &mut out[idx];
+            // If the target didn't already have an established canonical ID, adopt `stable_id`.
+            if let Some(canon) = stable_id {
+                let target_raw = target
+                    .id
+                    .strip_prefix(CONV_PREFIX)
+                    .unwrap_or(&target.id);
+                if !existing_alias.contains_key(target_raw) {
+                    target.id = canon;
+                }
+            }
             target.message_count += summary.message_count;
             target.unread |= summary.unread;
             target.starred |= summary.starred;
@@ -1870,6 +2049,9 @@ fn merge_by_subject(
                 target_convs.push(raw_conv);
             }
             continue;
+        }
+        if let Some(canon) = stable_id {
+            summary.id = canon;
         }
         let idx = out.len();
         if !norm.is_empty() {
