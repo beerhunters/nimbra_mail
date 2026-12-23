@@ -39,9 +39,9 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Prefix distinguishing Exchange ConversationId thread keys from raw ItemId keys (e.g. drafts).
 const CONV_PREFIX: &str = "conv:";
-/// Prefix for EWS sync states generated after the conversation-dedup fix; older states
-/// trigger a one-time `HistoryExpired` relist in `mailstore` to purge stale duplicate rows.
-const SYNC_STATE_PREFIX: &str = "v2:";
+/// Prefix for EWS sync states generated after the archive/folder-label fix; older states
+/// trigger a one-time `HistoryExpired` relist in `mailstore` to purge stale Inbox rows.
+const SYNC_STATE_PREFIX: &str = "v3:";
 /// Encrypted store record for subject-merged conversation groups.
 const CONV_GROUPS_KEY: &str = "ews-conv-groups";
 /// How long GAL (`ResolveNames`) answers stay cached in memory.
@@ -283,24 +283,97 @@ impl Client {
         Ok(id)
     }
 
-    /// Resolves or creates an Archive folder so `Change::Archive` works even on Exchange
-    /// mailboxes that don't have a built-in `archive` distinguished folder.
-    fn archive_folder_xml(&self) -> Result<String> {
+    /// Resolves the Archive folder's real Exchange `FolderId`, creating one if the mailbox
+    /// has neither a built-in `archive` distinguished folder nor an `Archive`/`Архив` folder.
+    fn archive_folder_id(&self) -> Result<String> {
         if let Ok(id) = self.distinguished_folder_id("archive") {
-            return Ok(format!(r#"<t:FolderId Id="{}"/>"#, xml_escape(&id)));
+            return Ok(id);
         }
         let folders = self.user_folders()?;
         if let Some(f) = folders
             .iter()
             .find(|f| f.name.eq_ignore_ascii_case("Archive") || f.name == "Архив")
         {
-            return Ok(format!(r#"<t:FolderId Id="{}"/>"#, xml_escape(&f.id)));
+            self.system_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert("archive".to_string(), f.id.clone());
+            return Ok(f.id.clone());
         }
         let created = self.create_label("Archive")?;
-        Ok(format!(
-            r#"<t:FolderId Id="{}"/>"#,
-            xml_escape(&created.id)
-        ))
+        self.system_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert("archive".to_string(), created.id.clone());
+        Ok(created.id)
+    }
+
+    /// Resolves or creates an Archive folder XML snippet.
+    fn archive_folder_xml(&self) -> Result<String> {
+        let id = self.archive_folder_id()?;
+        Ok(format!(r#"<t:FolderId Id="{}"/>"#, xml_escape(&id)))
+    }
+
+    /// Maps real Exchange `FolderId`s to Nimbra label tags (`INBOX`, `ARCHIVE`, `SENT`,
+    /// `DRAFT`, `TRASH`, `SPAM`, or custom folder IDs).
+    fn folder_label_map(&self) -> HashMap<String, String> {
+        // Ensure core system folders are resolved (cached after first lookup).
+        let _ = self.distinguished_folder_id("inbox");
+        let _ = self.archive_folder_id();
+        let _ = self.distinguished_folder_id("sentitems");
+        let _ = self.distinguished_folder_id("drafts");
+        let _ = self.distinguished_folder_id("deleteditems");
+        let _ = self.distinguished_folder_id("junkemail");
+
+        let mut map = HashMap::new();
+        // Custom user folders first so system roles (e.g. fallback Archive folder) win.
+        if let Some(folders) = self
+            .folders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            for f in folders {
+                map.insert(f.id.clone(), f.id);
+            }
+        }
+        let sys = self
+            .system_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for (dist, tag) in [
+            ("inbox", "INBOX"),
+            ("archive", "ARCHIVE"),
+            ("sentitems", "SENT"),
+            ("drafts", "DRAFT"),
+            ("deleteditems", "TRASH"),
+            ("junkemail", "SPAM"),
+        ] {
+            if let Some(id) = sys.get(dist) {
+                map.insert(id.clone(), tag.to_string());
+            }
+        }
+        map
+    }
+
+    /// Returns the Nimbra label tag for an Exchange `ParentFolderId`, refreshing the folder
+    /// cache once if the ID is not yet known.
+    fn resolve_folder_label(&self, folder_id: &str, map: &mut HashMap<String, String>) -> Option<String> {
+        if let Some(label) = map.get(folder_id) {
+            return Some(label.clone());
+        }
+        // Unknown folder id: refresh custom folder list once in case a folder was added.
+        *self
+            .folders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        if let Ok(folders) = self.user_folders() {
+            for f in folders {
+                map.entry(f.id.clone()).or_insert(f.id);
+            }
+        }
+        map.get(folder_id).cloned()
     }
 
     fn user_folders(&self) -> Result<Vec<FolderInfo>> {
@@ -438,7 +511,12 @@ impl Client {
     }
 
     /// Fetches all items in one or more Exchange conversations via `GetConversationItems`.
-    fn fetch_conversations_items(&self, conv_ids: &[String], base_shape: &str) -> Result<String> {
+    fn fetch_conversations_items(
+        &self,
+        conv_ids: &[String],
+        base_shape: &str,
+        ignore_deleted: bool,
+    ) -> Result<String> {
         let convs_xml: String = conv_ids
             .iter()
             .map(|id| {
@@ -448,15 +526,43 @@ impl Client {
                 )
             })
             .collect();
+        let body_type = if base_shape == "AllProperties" {
+            "<t:BodyType>HTML</t:BodyType>"
+        } else {
+            ""
+        };
+        let extra_props = if base_shape == "IdOnly" {
+            r#"<t:AdditionalProperties>
+      <t:FieldURI FieldURI="item:ParentFolderId"/>
+      <t:FieldURI FieldURI="item:ConversationId"/>
+    </t:AdditionalProperties>"#
+        } else if base_shape == "Default" {
+            r#"<t:AdditionalProperties>
+      <t:FieldURI FieldURI="item:ParentFolderId"/>
+      <t:FieldURI FieldURI="message:IsRead"/>
+      <t:FieldURI FieldURI="item:HasAttachments"/>
+      <t:FieldURI FieldURI="item:Flag"/>
+      <t:FieldURI FieldURI="item:Preview"/>
+      <t:FieldURI FieldURI="item:ConversationId"/>
+    </t:AdditionalProperties>"#
+        } else {
+            ""
+        };
+        let ignore_xml = if ignore_deleted {
+            r#"<m:FoldersToIgnore>
+    <t:DistinguishedFolderId Id="deleteditems"/>
+  </m:FoldersToIgnore>"#
+        } else {
+            ""
+        };
         let body = format!(
             r#"<m:GetConversationItems>
   <m:ItemShape>
     <t:BaseShape>{base_shape}</t:BaseShape>
-    <t:BodyType>HTML</t:BodyType>
+    {body_type}
+    {extra_props}
   </m:ItemShape>
-  <m:FoldersToIgnore>
-    <t:DistinguishedFolderId Id="deleteditems"/>
-  </m:FoldersToIgnore>
+  {ignore_xml}
   <m:SortOrder>DateOrderAscending</m:SortOrder>
   <m:Conversations>
     {convs_xml}
@@ -478,6 +584,121 @@ impl Client {
             .unwrap_or_else(|| vec![primary_conv_id.to_string()])
     }
 
+    /// Always fetches fresh item IDs together with their current `ParentFolderId` label.
+    fn fetch_thread_items_with_folders(
+        &self,
+        id: &str,
+        ignore_deleted: bool,
+    ) -> Result<Vec<(String, Option<String>)>> {
+        let Some(conv_id) = id.strip_prefix(CONV_PREFIX) else {
+            let xml = self.fetch_message_node(id, false)?;
+            let doc = roxmltree::Document::parse(&xml)?;
+            let mut folder_map = self.folder_label_map();
+            let items = doc
+                .descendants()
+                .filter(|n| is_mail_node(*n))
+                .filter_map(|n| {
+                    let iid = item_id(n)?;
+                    let label = parent_folder_id(n)
+                        .and_then(|fid| self.resolve_folder_label(&fid, &mut folder_map));
+                    Some((iid, label))
+                })
+                .collect();
+            return Ok(items);
+        };
+        let conv_ids = self.group_conv_ids(id, conv_id);
+        let xml = self.fetch_conversations_items(&conv_ids, "IdOnly", ignore_deleted)?;
+        let doc = roxmltree::Document::parse(&xml)?;
+        let mut folder_map = self.folder_label_map();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for node in doc.descendants().filter(|n| is_mail_node(*n)) {
+            if let Some(iid) = item_id(node)
+                && seen.insert(iid.clone())
+            {
+                let label = parent_folder_id(node)
+                    .and_then(|fid| self.resolve_folder_label(&fid, &mut folder_map));
+                out.push((iid, label));
+            }
+        }
+        let ids: Vec<String> = out.iter().map(|(i, _)| i.clone()).collect();
+        if !ids.is_empty() {
+            self.remember_conv_items(id, ids);
+        }
+        Ok(out)
+    }
+
+    /// Executes an EWS `MoveItem` SOAP call, updating `item_to_conv` with any newly assigned
+    /// `ItemId`s and invalidating `conv_items` for `thread_id`.
+    /// Returns `Ok(moved_count)` (or `Err(DraftGone)` if every item was `ErrorItemNotFound`).
+    fn move_items(
+        &self,
+        thread_id: &str,
+        items: &[String],
+        dest_folder_xml: &str,
+        action_name: &str,
+    ) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let body = format!(
+            r#"<m:MoveItem>
+  <m:ToFolderId>{dest_folder_xml}</m:ToFolderId>
+  <m:ItemIds>{}</m:ItemIds>
+</m:MoveItem>"#,
+            item_ids_xml(items)
+        );
+        let xml = self.soap(&body)?;
+        // Always invalidate cached item IDs for this thread: MoveItem changes ItemIds on Exchange.
+        self.conv_items
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(thread_id);
+
+        if let Some(fault) = soap_fault_message(&xml) {
+            eprintln!("nimbra: EWS MoveItem ({action_name}) fault: {fault}");
+            bail!("Exchange fault: {}", mail::sanitize(&fault));
+        }
+
+        let (moved_new_ids, success_count, not_found_count, first_err) =
+            parse_move_item_responses(&xml)?;
+
+        // Keep old IDs in `item_to_conv` (for SyncFolderItems <Delete>) and record new IDs too.
+        if !moved_new_ids.is_empty() && thread_id.starts_with(CONV_PREFIX) {
+            let mut rev = self
+                .item_to_conv
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if rev.len() > 8000 {
+                rev.clear();
+            }
+            for new_id in &moved_new_ids {
+                rev.insert(new_id.clone(), thread_id.to_string());
+            }
+        }
+
+        if let Some((code, text)) = first_err {
+            eprintln!("nimbra: EWS MoveItem ({action_name}) error ({code}): {text}");
+            if success_count == 0 {
+                bail!(
+                    "Exchange error ({}): {}",
+                    mail::sanitize(&code),
+                    mail::sanitize(&text)
+                );
+            }
+        }
+        if not_found_count > 0 {
+            eprintln!(
+                "nimbra: EWS MoveItem ({action_name}): {not_found_count} item(s) not found, {success_count} moved",
+            );
+            if success_count == 0 {
+                return Err(DraftGone.into());
+            }
+        }
+        self.bump_writes();
+        Ok(success_count)
+    }
+
     /// Resolves all item IDs belonging to thread key `id` (either `conv:<ConversationId>` or a raw `ItemId`).
     fn resolve_thread_items(&self, id: &str) -> Result<Vec<String>> {
         let Some(conv_id) = id.strip_prefix(CONV_PREFIX) else {
@@ -494,7 +715,7 @@ impl Client {
             return Ok(cached);
         }
         let conv_ids = self.group_conv_ids(id, conv_id);
-        let xml = self.fetch_conversations_items(&conv_ids, "IdOnly")?;
+        let xml = self.fetch_conversations_items(&conv_ids, "IdOnly", true)?;
         let doc = roxmltree::Document::parse(&xml)?;
         let mut ids = Vec::new();
         for node in doc.descendants().filter(|n| is_mail_node(*n)) {
@@ -848,6 +1069,10 @@ impl Provider for Client {
             .folders
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
+        self.system_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.conv_items
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1019,6 +1244,7 @@ impl Provider for Client {
     }
 
     fn summary(&self, id: &str, recipient: bool) -> Result<Summary> {
+        let mut folder_map = self.folder_label_map();
         if let Some(conv_id) = id.strip_prefix(CONV_PREFIX) {
             let canon = self.canonical_key(id);
             if canon != id {
@@ -1027,7 +1253,7 @@ impl Provider for Client {
                 return Err(DraftGone.into());
             }
             let conv_ids = self.group_conv_ids(id, conv_id);
-            let xml = self.fetch_conversations_items(&conv_ids, "Default")?;
+            let xml = self.fetch_conversations_items(&conv_ids, "Default", true)?;
             let doc = roxmltree::Document::parse(&xml)?;
             let nodes: Vec<_> = doc.descendants().filter(|n| is_mail_node(*n)).collect();
             if nodes.is_empty() {
@@ -1035,7 +1261,14 @@ impl Provider for Client {
             }
             let item_ids: Vec<String> = nodes.iter().filter_map(|n| item_id(*n)).collect();
             self.remember_conv_items(id, item_ids);
-            return aggregate_conversation_summary(id, &nodes, "INBOX", recipient)
+            let folder_labels: Vec<Option<String>> = nodes
+                .iter()
+                .map(|n| {
+                    parent_folder_id(*n)
+                        .and_then(|fid| self.resolve_folder_label(&fid, &mut folder_map))
+                })
+                .collect();
+            return aggregate_conversation_summary(id, &nodes, &folder_labels, recipient)
                 .ok_or_else(|| anyhow!("could not parse Exchange conversation summary"));
         }
         let xml = self.fetch_message_node(id, false)?;
@@ -1044,14 +1277,17 @@ impl Provider for Client {
             .descendants()
             .find(|n| is_mail_node(*n))
             .ok_or_else(|| anyhow!(DraftGone))?;
-        parse_summary(node, "INBOX", recipient)
+        let label = parent_folder_id(node)
+            .and_then(|fid| self.resolve_folder_label(&fid, &mut folder_map))
+            .unwrap_or_default();
+        parse_summary(node, &label, recipient)
             .ok_or_else(|| anyhow!("could not parse Exchange message summary"))
     }
 
     fn thread(&self, id: &str) -> Result<Vec<Message>> {
         if let Some(conv_id) = id.strip_prefix(CONV_PREFIX) {
             let conv_ids = self.group_conv_ids(id, conv_id);
-            let xml = self.fetch_conversations_items(&conv_ids, "AllProperties")?;
+            let xml = self.fetch_conversations_items(&conv_ids, "AllProperties", true)?;
             let doc = roxmltree::Document::parse(&xml)?;
             let mut seen_keys = HashSet::new();
             let mut item_ids = Vec::new();
@@ -1125,22 +1361,73 @@ impl Provider for Client {
     }
 
     fn change(&self, id: &str, change: Change) -> Result<()> {
-        let items = self.resolve_thread_items(id)?;
-        if items.is_empty() {
-            return Ok(());
-        }
-        let body = match change {
-            Change::MarkRead | Change::MarkUnread => {
-                let val = if matches!(change, Change::MarkRead) {
-                    "true"
-                } else {
-                    "false"
+        match change {
+            Change::Archive
+            | Change::Unarchive
+            | Change::Untrash
+            | Change::NotSpam
+            | Change::Trash
+            | Change::Spam => {
+                let ignore_deleted = !matches!(change, Change::Untrash);
+                let items_with_folders =
+                    self.fetch_thread_items_with_folders(id, ignore_deleted)?;
+                let targets: Vec<String> = filter_move_targets(&items_with_folders, change);
+                if targets.is_empty() {
+                    return Ok(());
+                }
+                let (dest_xml, action_name) = match change {
+                    Change::Archive => (self.archive_folder_xml()?, "Archive"),
+                    Change::Unarchive => {
+                        (r#"<t:DistinguishedFolderId Id="inbox"/>"#.to_string(), "Unarchive")
+                    }
+                    Change::Untrash => {
+                        (r#"<t:DistinguishedFolderId Id="inbox"/>"#.to_string(), "Untrash")
+                    }
+                    Change::NotSpam => {
+                        (r#"<t:DistinguishedFolderId Id="inbox"/>"#.to_string(), "NotSpam")
+                    }
+                    Change::Trash => (
+                        r#"<t:DistinguishedFolderId Id="deleteditems"/>"#.to_string(),
+                        "Trash",
+                    ),
+                    Change::Spam => (
+                        r#"<t:DistinguishedFolderId Id="junkemail"/>"#.to_string(),
+                        "Spam",
+                    ),
+                    _ => unreachable!(),
                 };
-                let changes_xml: String = items
-                    .iter()
-                    .map(|item| {
-                        format!(
-                            r#"<t:ItemChange>
+                self.move_items(id, &targets, &dest_xml, action_name)?;
+                return Ok(());
+            }
+            Change::MarkRead | Change::MarkUnread | Change::Star | Change::Unstar => {}
+        }
+
+        // UpdateItem path (read/unread, star/unstar): retry once with fresh IDs if cache went stale.
+        for attempt in 0..2 {
+            let items = if attempt == 0 {
+                self.resolve_thread_items(id)?
+            } else {
+                self.conv_items
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(id);
+                self.resolve_thread_items(id)?
+            };
+            if items.is_empty() {
+                return Ok(());
+            }
+            let body = match change {
+                Change::MarkRead | Change::MarkUnread => {
+                    let val = if matches!(change, Change::MarkRead) {
+                        "true"
+                    } else {
+                        "false"
+                    };
+                    let changes_xml: String = items
+                        .iter()
+                        .map(|item| {
+                            format!(
+                                r#"<t:ItemChange>
       <t:ItemId Id="{}"/>
       <t:Updates>
         <t:SetItemField>
@@ -1149,33 +1436,33 @@ impl Provider for Client {
         </t:SetItemField>
       </t:Updates>
     </t:ItemChange>"#,
-                            xml_escape(item)
-                        )
-                    })
-                    .collect();
-                format!(
-                    r#"<m:UpdateItem MessageDisposition="SaveOnly" ConflictResolution="AlwaysOverwrite">
+                                xml_escape(item)
+                            )
+                        })
+                        .collect();
+                    format!(
+                        r#"<m:UpdateItem MessageDisposition="SaveOnly" ConflictResolution="AlwaysOverwrite">
   <m:ItemChanges>{changes_xml}</m:ItemChanges>
 </m:UpdateItem>"#
-                )
-            }
-            Change::Star | Change::Unstar => {
-                let status = if matches!(change, Change::Star) {
-                    "Flagged"
-                } else {
-                    "NotFlagged"
-                };
-                // Flag/unflag the newest item (or all items on unstar).
-                let targets: &[String] = if matches!(change, Change::Star) {
-                    &items[items.len().saturating_sub(1)..]
-                } else {
-                    &items
-                };
-                let changes_xml: String = targets
-                    .iter()
-                    .map(|item| {
-                        format!(
-                            r#"<t:ItemChange>
+                    )
+                }
+                Change::Star | Change::Unstar => {
+                    let status = if matches!(change, Change::Star) {
+                        "Flagged"
+                    } else {
+                        "NotFlagged"
+                    };
+                    // Flag/unflag the newest item (or all items on unstar).
+                    let targets: &[String] = if matches!(change, Change::Star) {
+                        &items[items.len().saturating_sub(1)..]
+                    } else {
+                        &items
+                    };
+                    let changes_xml: String = targets
+                        .iter()
+                        .map(|item| {
+                            format!(
+                                r#"<t:ItemChange>
       <t:ItemId Id="{}"/>
       <t:Updates>
         <t:SetItemField>
@@ -1184,51 +1471,33 @@ impl Provider for Client {
         </t:SetItemField>
       </t:Updates>
     </t:ItemChange>"#,
-                            xml_escape(item)
-                        )
-                    })
-                    .collect();
-                format!(
-                    r#"<m:UpdateItem MessageDisposition="SaveOnly" ConflictResolution="AlwaysOverwrite">
+                                xml_escape(item)
+                            )
+                        })
+                        .collect();
+                    format!(
+                        r#"<m:UpdateItem MessageDisposition="SaveOnly" ConflictResolution="AlwaysOverwrite">
   <m:ItemChanges>{changes_xml}</m:ItemChanges>
 </m:UpdateItem>"#
-                )
+                    )
+                }
+                _ => unreachable!(),
+            };
+            let xml = self.soap(&body)?;
+            match check_soap_ok(&xml) {
+                Ok(()) => {
+                    self.bump_writes();
+                    return Ok(());
+                }
+                Err(err) if attempt == 0 && err.is::<DraftGone>() => {
+                    continue;
+                }
+                Err(err) => {
+                    eprintln!("nimbra: EWS UpdateItem ({change:?}) failed: {err}");
+                    return Err(err);
+                }
             }
-            Change::Archive => {
-                let dest = self.archive_folder_xml()?;
-                format!(
-                    r#"<m:MoveItem>
-  <m:ToFolderId>{dest}</m:ToFolderId>
-  <m:ItemIds>{}</m:ItemIds>
-</m:MoveItem>"#,
-                    item_ids_xml(&items)
-                )
-            }
-            Change::Unarchive | Change::Untrash | Change::NotSpam => format!(
-                r#"<m:MoveItem>
-  <m:ToFolderId><t:DistinguishedFolderId Id="inbox"/></m:ToFolderId>
-  <m:ItemIds>{}</m:ItemIds>
-</m:MoveItem>"#,
-                item_ids_xml(&items)
-            ),
-            Change::Trash => format!(
-                r#"<m:MoveItem>
-  <m:ToFolderId><t:DistinguishedFolderId Id="deleteditems"/></m:ToFolderId>
-  <m:ItemIds>{}</m:ItemIds>
-</m:MoveItem>"#,
-                item_ids_xml(&items)
-            ),
-            Change::Spam => format!(
-                r#"<m:MoveItem>
-  <m:ToFolderId><t:DistinguishedFolderId Id="junkemail"/></m:ToFolderId>
-  <m:ItemIds>{}</m:ItemIds>
-</m:MoveItem>"#,
-                item_ids_xml(&items)
-            ),
-        };
-        let xml = self.soap(&body)?;
-        check_soap_ok(&xml)?;
-        self.bump_writes();
+        }
         Ok(())
     }
 
@@ -1462,25 +1731,30 @@ impl Provider for Client {
             .folders
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
+        self.system_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|k, v| !(k == "archive" && v == id));
         Ok(())
     }
 
     fn add_label(&self, id: &str, label_id: &str) -> Result<()> {
-        let items = self.resolve_thread_items(id)?;
-        if items.is_empty() {
+        let items_with_folders = self.fetch_thread_items_with_folders(id, true)?;
+        let targets: Vec<String> = items_with_folders
+            .into_iter()
+            .filter(|(_, folder)| {
+                !matches!(
+                    folder.as_deref(),
+                    Some("SENT") | Some("DRAFT") | Some("TRASH")
+                ) && folder.as_deref() != Some(label_id)
+            })
+            .map(|(iid, _)| iid)
+            .collect();
+        if targets.is_empty() {
             return Ok(());
         }
-        let body = format!(
-            r#"<m:MoveItem>
-  <m:ToFolderId><t:FolderId Id="{}"/></m:ToFolderId>
-  <m:ItemIds>{}</m:ItemIds>
-</m:MoveItem>"#,
-            xml_escape(label_id),
-            item_ids_xml(&items)
-        );
-        let xml = self.soap(&body)?;
-        check_soap_ok(&xml)?;
-        self.bump_writes();
+        let dest = format!(r#"<t:FolderId Id="{}"/>"#, xml_escape(label_id));
+        self.move_items(id, &targets, &dest, "MoveToFolder")?;
         Ok(())
     }
 
@@ -2111,7 +2385,10 @@ fn parse_conversation(
         })
         .unwrap_or_default();
 
-    let mut labels = vec![label.to_string()];
+    let mut labels = Vec::new();
+    if !label.is_empty() {
+        labels.push(label.to_string());
+    }
     if unread {
         labels.push("UNREAD".to_string());
     }
@@ -2139,40 +2416,142 @@ fn parse_conversation(
     Some((summary, items))
 }
 
+fn parent_folder_id(node: roxmltree::Node<'_, '_>) -> Option<String> {
+    node.children()
+        .find(|c| c.has_tag_name("ParentFolderId"))
+        .and_then(|c| c.attribute("Id"))
+        .map(str::to_string)
+}
+
+/// Filters a conversation's `(item_id, folder_label)` list down to only the items that
+/// should actually be moved for `change`, leaving Sent Items / Drafts / already-moved items alone.
+fn filter_move_targets(items: &[(String, Option<String>)], change: Change) -> Vec<String> {
+    items
+        .iter()
+        .filter(|(_, folder)| match change {
+            Change::Archive => !matches!(
+                folder.as_deref(),
+                Some("ARCHIVE") | Some("SENT") | Some("DRAFT") | Some("TRASH") | Some("SPAM")
+            ),
+            Change::Unarchive | Change::NotSpam => !matches!(
+                folder.as_deref(),
+                Some("INBOX") | Some("SENT") | Some("DRAFT") | Some("TRASH")
+            ),
+            Change::Untrash => matches!(folder.as_deref(), Some("TRASH")),
+            Change::Trash => !matches!(folder.as_deref(), Some("TRASH")),
+            Change::Spam => !matches!(
+                folder.as_deref(),
+                Some("SPAM") | Some("SENT") | Some("DRAFT") | Some("TRASH")
+            ),
+            _ => true,
+        })
+        .map(|(iid, _)| iid.clone())
+        .collect()
+}
+
+/// Parses individual `<MoveItemResponseMessage>` nodes so partial failures or stale
+/// `ErrorItemNotFound` entries do not abort or get masked silently.
+fn parse_move_item_responses(
+    xml: &str,
+) -> Result<(Vec<String>, usize, usize, Option<(String, String)>)> {
+    let doc = roxmltree::Document::parse(xml).context("parsing Exchange MoveItem XML")?;
+    let mut moved_new_ids = Vec::new();
+    let mut success_count = 0usize;
+    let mut not_found_count = 0usize;
+    let mut first_err: Option<(String, String)> = None;
+    for resp in doc
+        .descendants()
+        .filter(|n| n.has_tag_name("MoveItemResponseMessage"))
+    {
+        match resp.attribute("ResponseClass") {
+            Some("Success") => {
+                success_count += 1;
+                if let Some(items_node) = resp.children().find(|n| n.has_tag_name("Items")) {
+                    for item in items_node.children().filter(|n| n.is_element()) {
+                        if let Some(new_id) = item_id(item) {
+                            moved_new_ids.push(new_id);
+                        }
+                    }
+                }
+            }
+            Some("Error") => {
+                let code = child_text(resp, "ResponseCode").unwrap_or_default();
+                let text = child_text(resp, "MessageText").unwrap_or_default();
+                if code == "ErrorItemNotFound" {
+                    not_found_count += 1;
+                } else if first_err.is_none() {
+                    first_err = Some((code, text));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((moved_new_ids, success_count, not_found_count, first_err))
+}
+
 fn aggregate_conversation_summary(
     conv_key: &str,
     nodes: &[roxmltree::Node<'_, '_>],
-    label: &str,
+    folder_labels: &[Option<String>],
     recipient_row: bool,
 ) -> Option<Summary> {
     let latest = *nodes.last()?;
-    let mut base = parse_summary(latest, label, recipient_row)?;
+    let latest_label = folder_labels
+        .last()
+        .and_then(|l| l.as_deref())
+        .unwrap_or("");
+    let mut base = parse_summary(latest, latest_label, recipient_row)?;
     base.id = conv_key.to_string();
     base.message_count = nodes.len();
-    let any_unread = nodes
-        .iter()
-        .any(|n| child_text(*n, "IsRead").is_some_and(|v| v.eq_ignore_ascii_case("false")));
-    let any_starred = nodes.iter().any(|n| {
-        n.children()
+
+    let mut labels = Vec::new();
+    let mut message_labels = Vec::with_capacity(nodes.len());
+    let mut any_unread = false;
+    let mut any_starred = false;
+    let mut any_attachments = false;
+
+    for (node, folder_opt) in nodes.iter().zip(folder_labels.iter()) {
+        let unread = child_text(*node, "IsRead").is_some_and(|v| v.eq_ignore_ascii_case("false"));
+        let starred = node
+            .children()
             .find(|c| c.has_tag_name("Flag"))
             .and_then(|f| child_text(f, "FlagStatus"))
-            .is_some_and(|s| s.eq_ignore_ascii_case("Flagged"))
-    });
-    let any_attachments = nodes
-        .iter()
-        .any(|n| child_text(*n, "HasAttachments").is_some_and(|v| v.eq_ignore_ascii_case("true")));
-    base.unread = any_unread;
-    base.starred = any_starred;
-    base.has_attachments = Some(any_attachments);
-    let mut labels = vec![label.to_string()];
+            .is_some_and(|s| s.eq_ignore_ascii_case("Flagged"));
+        let has_att =
+            child_text(*node, "HasAttachments").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        any_unread |= unread;
+        any_starred |= starred;
+        any_attachments |= has_att;
+
+        let mut msg_lbl = Vec::new();
+        if let Some(folder) = folder_opt.as_deref()
+            && !folder.is_empty()
+        {
+            msg_lbl.push(folder.to_string());
+            if !labels.iter().any(|l| l == folder) {
+                labels.push(folder.to_string());
+            }
+        }
+        if unread {
+            msg_lbl.push("UNREAD".to_string());
+        }
+        if starred {
+            msg_lbl.push("STARRED".to_string());
+        }
+        message_labels.push(msg_lbl);
+    }
+
     if any_unread {
         labels.push("UNREAD".to_string());
     }
     if any_starred {
         labels.push("STARRED".to_string());
     }
-    base.labels = labels.clone();
-    base.message_labels = vec![labels];
+    base.unread = any_unread;
+    base.starred = any_starred;
+    base.has_attachments = Some(any_attachments);
+    base.labels = labels;
+    base.message_labels = message_labels;
     Some(base)
 }
 
@@ -2211,7 +2590,10 @@ fn parse_summary(
         .is_some_and(|s| s.eq_ignore_ascii_case("Flagged"));
     let has_attachments =
         child_text(node, "HasAttachments").map(|v| v.eq_ignore_ascii_case("true"));
-    let mut labels = vec![label.to_string()];
+    let mut labels = Vec::new();
+    if !label.is_empty() {
+        labels.push(label.to_string());
+    }
     if unread {
         labels.push("UNREAD".to_string());
     }
@@ -2423,5 +2805,79 @@ mod tests {
         assert!(sum.unread);
         assert!(sum.starred);
         assert_eq!(items, vec!["i1", "i2", "i3"]);
+    }
+
+    #[test]
+    fn filters_move_targets_by_folder_and_parses_move_responses() {
+        let items = vec![
+            ("m_inbox".to_string(), Some("INBOX".to_string())),
+            ("m_sent".to_string(), Some("SENT".to_string())),
+            ("m_archive".to_string(), Some("ARCHIVE".to_string())),
+            ("m_trash".to_string(), Some("TRASH".to_string())),
+            ("m_custom".to_string(), Some("fld_123".to_string())),
+        ];
+        assert_eq!(
+            filter_move_targets(&items, Change::Archive),
+            vec!["m_inbox", "m_custom"]
+        );
+        assert_eq!(
+            filter_move_targets(&items, Change::Unarchive),
+            vec!["m_archive", "m_custom"]
+        );
+        assert_eq!(
+            filter_move_targets(&items, Change::Untrash),
+            vec!["m_trash"]
+        );
+        assert_eq!(
+            filter_move_targets(&items, Change::Trash),
+            vec!["m_inbox", "m_sent", "m_archive", "m_custom"]
+        );
+
+        let xml = r#"<m:MoveItemResponse>
+          <m:ResponseMessages>
+            <m:MoveItemResponseMessage ResponseClass="Success">
+              <m:ResponseCode>NoError</m:ResponseCode>
+              <m:Items><t:Message><t:ItemId Id="NEW_1"/></t:Message></m:Items>
+            </m:MoveItemResponseMessage>
+            <m:MoveItemResponseMessage ResponseClass="Error">
+              <m:ResponseCode>ErrorItemNotFound</m:ResponseCode>
+              <m:MessageText>The specified object was not found.</m:MessageText>
+            </m:MoveItemResponseMessage>
+          </m:ResponseMessages>
+        </m:MoveItemResponse>"#;
+        let (moved, ok_count, not_found, err) = parse_move_item_responses(xml).unwrap();
+        assert_eq!(moved, vec!["NEW_1"]);
+        assert_eq!(ok_count, 1);
+        assert_eq!(not_found, 1);
+        assert!(err.is_none());
+    }
+
+    #[test]
+    fn aggregate_summary_uses_real_folder_labels_instead_of_inbox() {
+        let xml = r#"<Root>
+          <Message>
+            <ItemId Id="1"/>
+            <ParentFolderId Id="arch_id"/>
+            <Subject>Test</Subject>
+            <DateTimeReceived>2026-12-20T10:00:00Z</DateTimeReceived>
+            <IsRead>true</IsRead>
+          </Message>
+          <Message>
+            <ItemId Id="2"/>
+            <ParentFolderId Id="sent_id"/>
+            <Subject>Re: Test</Subject>
+            <DateTimeReceived>2026-12-20T11:00:00Z</DateTimeReceived>
+            <IsRead>true</IsRead>
+          </Message>
+        </Root>"#;
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let nodes: Vec<_> = doc.descendants().filter(|n| is_mail_node(*n)).collect();
+        let folders = vec![Some("ARCHIVE".to_string()), Some("SENT".to_string())];
+        let sum = aggregate_conversation_summary("conv:X", &nodes, &folders, false).unwrap();
+        assert_eq!(sum.labels, vec!["ARCHIVE", "SENT"]);
+        assert!(!sum.labels.iter().any(|l| l == "INBOX"));
+        assert_eq!(sum.message_labels.len(), 2);
+        assert_eq!(sum.message_labels[0], vec!["ARCHIVE"]);
+        assert_eq!(sum.message_labels[1], vec!["SENT"]);
     }
 }
