@@ -713,6 +713,7 @@ pub fn show_mail_fallback(
     const CARD_W: f32 = 340.;
     const CARD_H: f32 = 82.;
     const MARGIN: f32 = 14.;
+    let slot = crate::popup_stack::PopupSlot::acquire(CARD_H);
     let win_w = CARD_W + MARGIN * 2.;
     let win_h = CARD_H + MARGIN * 2.;
     let display = cx.primary_display();
@@ -720,10 +721,10 @@ pub fn show_mail_fallback(
         Some(d) => {
             let b = d.bounds();
             let x = b.origin.x + b.size.width - px(win_w) - px(12.);
-            let y = b.origin.y + px(36.);
+            let y = b.origin.y + px(36. + slot.top_offset);
             (Some(d.id()), point(x, y))
         }
-        None => (None, point(px(40.), px(40.))),
+        None => (None, point(px(40.), px(40. + slot.top_offset))),
     };
     let bounds = gpui::Bounds {
         origin,
@@ -734,6 +735,7 @@ pub fn show_mail_fallback(
         id: String,
         title: SharedString,
         body: SharedString,
+        _slot: crate::popup_stack::PopupSlot,
     }
 
     impl Render for FallbackBanner {
@@ -750,25 +752,25 @@ pub fn show_mail_fallback(
             let note_id = self.id.clone();
             div()
                 .size_full()
-                .p(px(MARGIN))
+                .p(crate::ui::dp(MARGIN))
                 .font_family(crate::theme::SANS)
                 .child(
                     div()
                         .id("mail-fallback-banner")
-                        .w(px(CARD_W))
-                        .h(px(CARD_H))
-                        .rounded(px(12.))
+                        .w(crate::ui::dp(CARD_W))
+                        .h(crate::ui::dp(CARD_H))
+                        .rounded(crate::ui::dp(12.))
                         .bg(t.raised)
                         .border_1()
                         .border_color(t.border_strong)
                         .shadow_lg()
-                        .px(px(14.))
-                        .py(px(10.))
+                        .px(crate::ui::dp(14.))
+                        .py(crate::ui::dp(10.))
                         .cursor_pointer()
                         .flex()
                         .flex_col()
                         .justify_center()
-                        .gap(px(3.))
+                        .gap(crate::ui::dp(3.))
                         .on_click(cx.listener(move |_, _, window, _| {
                             if let Some(a) = about(&note_id) {
                                 crate::integration::post(crate::integration::Event::Notification {
@@ -784,12 +786,12 @@ pub fn show_mail_fallback(
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(8.))
+                                .gap(crate::ui::dp(8.))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_size(px(13.))
+                                        .text_size(crate::ui::dp(13.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(t.text)
                                         .overflow_hidden()
@@ -799,14 +801,14 @@ pub fn show_mail_fallback(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(crate::ui::dp(10.5))
                                         .text_color(t.violet)
                                         .child("Nimbra"),
                                 ),
                         )
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(crate::ui::dp(12.))
                                 .text_color(t.text2)
                                 .overflow_hidden()
                                 .whitespace_nowrap()
@@ -857,6 +859,7 @@ pub fn show_mail_fallback(
                     id,
                     title: title.into(),
                     body: body.into(),
+                    _slot: slot,
                 }
             })
         },

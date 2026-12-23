@@ -69,6 +69,7 @@ const SCREENS: &[(&str, Tab)] = &[
     ("settings-composing-preview", Tab::Composing),
     ("settings-notifications", Tab::Notifications),
     ("settings-rules", Tab::Rules),
+    ("settings-calendar", Tab::Calendar),
     ("settings-appearance", Tab::Appearance),
     ("settings-privacy", Tab::Privacy),
     ("settings-assistants", Tab::Assistants),
@@ -122,6 +123,7 @@ pub(super) enum Tab {
     Composing,
     Notifications,
     Rules,
+    Calendar,
     Privacy,
     Assistants,
     Shortcuts,
@@ -130,7 +132,7 @@ pub(super) enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 12] = [
+    const ALL: [Tab; 13] = [
         Tab::General,
         Tab::Accounts,
         Tab::Appearance,
@@ -138,6 +140,7 @@ impl Tab {
         Tab::Composing,
         Tab::Notifications,
         Tab::Rules,
+        Tab::Calendar,
         Tab::Privacy,
         Tab::Assistants,
         Tab::Shortcuts,
@@ -153,7 +156,8 @@ impl Tab {
             Tab::Reading => t!("settings-tab-reading"),
             Tab::Composing => t!("settings-tab-composing"),
             Tab::Notifications => t!("settings-tab-notifications"),
-            Tab::Rules => "Правила".into(),
+            Tab::Rules => t!("extras-tab-rules"),
+            Tab::Calendar => t!("extras-tab-calendar"),
             Tab::Privacy => t!("settings-tab-privacy"),
             Tab::Assistants => t!("settings-tab-assistants"),
             Tab::Shortcuts => t!("settings-tab-shortcuts"),
@@ -171,6 +175,7 @@ impl Tab {
             Tab::Composing => "draft",
             Tab::Notifications => "bell",
             Tab::Rules => "folder-input",
+            Tab::Calendar => "calendar",
             Tab::Privacy => "lock",
             Tab::Assistants => "link",
             Tab::Shortcuts => "list",
@@ -357,10 +362,14 @@ pub(super) struct SettingsWindow {
     sc_search: Entity<TextInput>,
     /// Rules tab draft fields.
     rule_from: Entity<TextInput>,
+    rule_to: Entity<TextInput>,
     rule_subject: Entity<TextInput>,
     rule_snippet: Entity<TextInput>,
+    rule_exclude: Entity<TextInput>,
     rule_folder: Entity<TextInput>,
     rule_account: Option<String>,
+    rule_has_att: bool,
+    rule_stop: bool,
     rule_archive: bool,
     rule_move: bool,
     rule_mark_read: bool,
@@ -368,7 +377,15 @@ pub(super) struct SettingsWindow {
     rule_trash: bool,
     rule_editing: Option<String>,
     rule_folder_open: bool,
+    rule_preview: Option<SharedString>,
     rule_error: Option<SharedString>,
+    /// Calendar preferences & Exchange Out-of-Office state.
+    cal_prefs: crate::calendar_prefs::CalendarPrefs,
+    cal_sources: Vec<crate::calendar_macos::CalendarSource>,
+    oof_loaded_for: Option<String>,
+    oof_enabled: bool,
+    oof_text: Entity<TextInput>,
+    oof_status: Option<SharedString>,
     record_focus: FocusHandle,
     /// The shortcut whose key was typed last, whose field has the keyboard after.
     last_record: Option<&'static str>,
@@ -421,10 +438,15 @@ impl SettingsWindow {
         let alias_address = field(cx, || "name@domain".into());
         let alias_name = field(cx, || t!("settings-alias-name-placeholder"));
         let custom_hex = field(cx, || "#6e5cf6".into());
-        let rule_from = field(cx, || "Отправитель или домен (например, @jira.ru)".into());
-        let rule_subject = field(cx, || "Слово в теме письма (например, Отчёт)".into());
+        let rule_from = field(cx, || "Отправитель или домен (например, @jira.ru, @corp.ru)".into());
+        let rule_to = field(cx, || "Кому / Копия (необязательно)".into());
+        let rule_subject = field(cx, || "Слово в теме (через запятую = ИЛИ)".into());
         let rule_snippet = field(cx, || "Слово в тексте письма (необязательно)".into());
+        let rule_exclude = field(cx, || "Исключить слова (НЕ содержит, необязательно)".into());
         let rule_folder = field(cx, || "Название папки (например, Отчёты)".into());
+        let oof_text = field(cx, || "Текст автоответа Exchange (например, В отпуске до 10 числа)".into());
+        let cal_prefs = crate::calendar_prefs::load();
+        let cal_sources = crate::calendar_macos::list_calendars();
         let sidebar_focus = cx.focus_handle().tab_stop(true);
         let mut subscriptions = subscriptions;
         let record_focus = cx.focus_handle();
@@ -544,10 +566,14 @@ impl SettingsWindow {
             custom_hex,
             custom_hex_for: None,
             rule_from,
+            rule_to,
             rule_subject,
             rule_snippet,
+            rule_exclude,
             rule_folder,
             rule_account: None,
+            rule_has_att: false,
+            rule_stop: false,
             rule_archive: true,
             rule_move: false,
             rule_mark_read: false,
@@ -555,7 +581,14 @@ impl SettingsWindow {
             rule_trash: false,
             rule_editing: None,
             rule_folder_open: false,
+            rule_preview: None,
             rule_error: None,
+            cal_prefs,
+            cal_sources,
+            oof_loaded_for: None,
+            oof_enabled: false,
+            oof_text,
+            oof_status: None,
             room: f32::MAX,
             single: false,
             listing: false,
@@ -1331,6 +1364,7 @@ impl Render for SettingsWindow {
             Tab::Composing => self.composing(&t, cx),
             Tab::Notifications => self.notifications(&t, cx),
             Tab::Rules => self.rules_tab(&t, cx),
+            Tab::Calendar => self.calendar_tab(&t, cx),
             Tab::Privacy => self.privacy(&t, cx),
             Tab::Assistants => self.assistants(&t, cx),
             Tab::Shortcuts => self.shortcuts(&t, window, cx),
@@ -7306,10 +7340,16 @@ impl SettingsWindow {
         self.rule_account = account;
         self.rule_error = None;
         self.rule_from.update(cx, |i, cx| i.set(from, usize::MAX, cx));
+        self.rule_to.update(cx, |i, cx| i.set(String::new(), 0, cx));
         self.rule_subject
             .update(cx, |i, cx| i.set(subject, usize::MAX, cx));
         self.rule_snippet
             .update(cx, |i, cx| i.set(String::new(), 0, cx));
+        self.rule_exclude
+            .update(cx, |i, cx| i.set(String::new(), 0, cx));
+        self.rule_has_att = false;
+        self.rule_stop = false;
+        self.rule_preview = None;
         cx.notify();
     }
 
@@ -7317,6 +7357,8 @@ impl SettingsWindow {
         self.rule_editing = Some(rule.id);
         self.rule_folder_open = false;
         self.rule_account = rule.account_id;
+        self.rule_has_att = rule.has_attachments == Some(true);
+        self.rule_stop = rule.stop_processing;
         self.rule_archive = rule.archive;
         self.rule_move = rule
             .move_to_label
@@ -7325,13 +7367,18 @@ impl SettingsWindow {
         self.rule_mark_read = rule.mark_read;
         self.rule_star = rule.star;
         self.rule_trash = rule.trash;
+        self.rule_preview = None;
         self.rule_error = None;
         self.rule_from
             .update(cx, |i, cx| i.set(rule.from_contains, usize::MAX, cx));
+        self.rule_to
+            .update(cx, |i, cx| i.set(rule.to_contains, usize::MAX, cx));
         self.rule_subject
             .update(cx, |i, cx| i.set(rule.subject_contains, usize::MAX, cx));
         self.rule_snippet
             .update(cx, |i, cx| i.set(rule.snippet_contains, usize::MAX, cx));
+        self.rule_exclude
+            .update(cx, |i, cx| i.set(rule.exclude_contains, usize::MAX, cx));
         self.rule_folder.update(cx, |i, cx| {
             i.set(rule.move_to_label.unwrap_or_default(), usize::MAX, cx)
         });
@@ -7341,7 +7388,10 @@ impl SettingsWindow {
     fn clear_rule_form(&mut self, cx: &mut Context<Self>) {
         self.rule_editing = None;
         self.rule_folder_open = false;
+        self.rule_preview = None;
         self.rule_error = None;
+        self.rule_has_att = false;
+        self.rule_stop = false;
         self.rule_archive = true;
         self.rule_move = false;
         self.rule_mark_read = false;
@@ -7349,25 +7399,110 @@ impl SettingsWindow {
         self.rule_trash = false;
         self.rule_from
             .update(cx, |i, cx| i.set(String::new(), 0, cx));
+        self.rule_to
+            .update(cx, |i, cx| i.set(String::new(), 0, cx));
         self.rule_subject
             .update(cx, |i, cx| i.set(String::new(), 0, cx));
         self.rule_snippet
+            .update(cx, |i, cx| i.set(String::new(), 0, cx));
+        self.rule_exclude
             .update(cx, |i, cx| i.set(String::new(), 0, cx));
         self.rule_folder
             .update(cx, |i, cx| i.set(String::new(), 0, cx));
         cx.notify();
     }
 
-    fn save_rule(&mut self, cx: &mut Context<Self>) {
+    fn draft_rule(&self, id: String, cx: &App) -> nimbra_core::rules::MailRule {
         let from = self.rule_from.read(cx).text().trim().to_string();
+        let to = self.rule_to.read(cx).text().trim().to_string();
         let subject = self.rule_subject.read(cx).text().trim().to_string();
         let snippet = self.rule_snippet.read(cx).text().trim().to_string();
+        let exclude = self.rule_exclude.read(cx).text().trim().to_string();
         let folder = self.rule_folder.read(cx).text().trim().to_string();
         let move_to_label = if self.rule_move && !folder.is_empty() {
-            Some(folder.clone())
+            Some(folder)
         } else {
             None
         };
+        nimbra_core::rules::MailRule {
+            id,
+            name: String::new(),
+            enabled: true,
+            account_id: self.rule_account.clone(),
+            subject_contains: subject,
+            from_contains: from,
+            to_contains: to,
+            snippet_contains: snippet,
+            exclude_contains: exclude,
+            has_attachments: self.rule_has_att.then_some(true),
+            archive: self.rule_archive && !self.rule_move && !self.rule_trash,
+            move_to_label,
+            mark_read: self.rule_mark_read && !self.rule_trash,
+            star: self.rule_star && !self.rule_trash,
+            trash: self.rule_trash,
+            stop_processing: self.rule_stop,
+            hit_count: 0,
+        }
+    }
+
+    fn test_rule(&mut self, cx: &mut Context<Self>) {
+        let rule = self.draft_rule("preview".to_string(), cx);
+        if !rule.has_condition() {
+            self.rule_error = Some("Сначала укажите условие для проверки".into());
+            cx.notify();
+            return;
+        }
+        let n = self.owner.read(cx);
+        let mut clients: Vec<(String, std::sync::Arc<mail::Client>)> = Vec::new();
+        if let Some(c) = &n.connection {
+            clients.push((n.account_id.clone(), c.clone()));
+        }
+        for (id, c) in &n.others {
+            if !clients.iter().any(|(seen, _)| seen == id) {
+                clients.push((id.clone(), c.clone()));
+            }
+        }
+        self.rule_error = None;
+        self.rule_preview = Some("Проверяю подходящие письма…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (total, samples) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut total = 0usize;
+                    let mut samples = Vec::new();
+                    for (acc, client) in clients {
+                        if let Ok((n, s)) = nimbra_core::rules::preview_rule(&*client, &acc, &rule, 2) {
+                            total += n;
+                            for subj in s {
+                                if samples.len() < 4 {
+                                    samples.push(subj);
+                                }
+                            }
+                        }
+                    }
+                    (total, samples)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.rule_preview = Some(
+                    if total == 0 {
+                        "Совпадений не найдено (проверены последние 200 писем во Входящих и Архиве)".to_string()
+                    } else {
+                        format!(
+                            "Найдено совпадений: {total} ({})",
+                            samples.join(" · ")
+                        )
+                    }
+                    .into(),
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_rule(&mut self, cx: &mut Context<Self>) {
         let editing_id = self.rule_editing.clone();
         let id = editing_id.clone().unwrap_or_else(|| {
             format!(
@@ -7378,23 +7513,11 @@ impl SettingsWindow {
                     .unwrap_or(0)
             )
         });
-        let rule = nimbra_core::rules::MailRule {
-            id,
-            name: String::new(),
-            enabled: true,
-            account_id: self.rule_account.clone(),
-            subject_contains: subject,
-            from_contains: from,
-            snippet_contains: snippet,
-            archive: self.rule_archive && !self.rule_move && !self.rule_trash,
-            move_to_label: move_to_label.clone(),
-            mark_read: self.rule_mark_read && !self.rule_trash,
-            star: self.rule_star && !self.rule_trash,
-            trash: self.rule_trash,
-        };
+        let rule = self.draft_rule(id, cx);
+        let move_to_label = rule.move_to_label.clone();
         if !rule.has_condition() {
             self.rule_error =
-                Some("Укажите хотя бы одно условие (отправитель, тема или текст)".into());
+                Some("Укажите хотя бы одно условие (отправитель, кому, тема, текст или вложения)".into());
             cx.notify();
             return;
         }
@@ -7416,8 +7539,10 @@ impl SettingsWindow {
                 && let Some(slot) = n.settings.rules.iter_mut().find(|r| r.id == edit_id)
             {
                 let was_enabled = slot.enabled;
+                let prev_hits = slot.hit_count;
                 *slot = rule;
                 slot.enabled = was_enabled;
+                slot.hit_count = prev_hits;
             } else {
                 n.settings.rules.push(rule);
             }
@@ -7584,8 +7709,32 @@ impl SettingsWindow {
                     .children(acc_pills),
             )
             .child(input_box(self.rule_from.clone(), t))
+            .child(input_box(self.rule_to.clone(), t))
             .child(input_box(self.rule_subject.clone(), t))
             .child(input_box(self.rule_snippet.clone(), t))
+            .child(input_box(self.rule_exclude.clone(), t))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(dp(6.))
+                    .child(
+                        chip("rule-cond-att", "С вложениями", self.rule_has_att, t).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.rule_has_att = !this.rule_has_att;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        chip("rule-act-stop", "Остановить остальные", self.rule_stop, t).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.rule_stop = !this.rule_stop;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
             .child(
                 div()
                     .pt(dp(2.))
@@ -7740,6 +7889,12 @@ impl SettingsWindow {
                     )
                 })
             })
+            .children(self.rule_preview.clone().map(|msg| {
+                div()
+                    .text_size(dp(12.))
+                    .text_color(t.mint)
+                    .child(msg)
+            }))
             .children(self.rule_error.clone().map(|err| {
                 div()
                     .text_size(dp(12.))
@@ -7771,6 +7926,12 @@ impl SettingsWindow {
                                 .id("rule-add-btn")
                                 .press_soft()
                                 .on_click(cx.listener(|this, _, _, cx| this.save_rule(cx))),
+                            )
+                            .child(
+                                button(t, ButtonKind::Secondary, &t!("extras-rules-preview"), None)
+                                    .id("rule-preview-btn")
+                                    .press_soft()
+                                    .on_click(cx.listener(|this, _, _, cx| this.test_rule(cx))),
                             )
                             .when(is_editing, |d| {
                                 d.child(
@@ -7821,7 +7982,12 @@ impl SettingsWindow {
                     .map(|(_, email)| format!(" ({email})"))
                     .unwrap_or_default();
                 let cond: SharedString = format!("{}{}", rule.describe_condition(), acc_label).into();
-                let act: SharedString = format!("→ {}", rule.describe_action()).into();
+                let hits_suffix = if rule.hit_count > 0 {
+                    format!(" · сработало {}", rule.hit_count)
+                } else {
+                    String::new()
+                };
+                let act: SharedString = format!("→ {}{hits_suffix}", rule.describe_action()).into();
                 list_rows.push(
                     row(
                         t,
@@ -7907,6 +8073,263 @@ impl SettingsWindow {
             ),
             group(t, Some("Активные правила"), list_rows),
         ]
+    }
+
+    fn calendar_tab(&mut self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let hover = t.hover;
+        let lead_mins = self.cal_prefs.lead_mins;
+        let lead_row = row(
+            t,
+            &t!("extras-calendar-lead"),
+            "Для всплывающего окна с кнопкой «Подключиться»",
+            div()
+                .flex()
+                .items_center()
+                .gap(dp(4.))
+                .children([1u32, 2, 5, 10].into_iter().map(|m| {
+                    let active = lead_mins == m;
+                    div()
+                        .id(("cal-lead", m as usize))
+                        .px(dp(9.))
+                        .h(dp(26.))
+                        .rounded(dp(7.))
+                        .border_1()
+                        .border_color(if active { t.violet } else { t.border })
+                        .bg(if active {
+                            t.violet.opacity(0.14)
+                        } else {
+                            t.surface
+                        })
+                        .hover(move |s| if active { s } else { s.bg(hover) })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(dp(12.))
+                        .text_color(if active { t.violet } else { t.text2 })
+                        .child(format!("{m} мин"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cal_prefs.lead_mins = m;
+                            crate::calendar_prefs::save(&this.cal_prefs);
+                            cx.notify();
+                        }))
+                })),
+        );
+
+        let cur_sound = self.cal_prefs.meeting_sound.clone();
+        let sounds = [
+            ("Glass", "Glass"),
+            ("Ping", "Ping"),
+            ("Pop", "Pop"),
+            ("Submarine", "Submarine"),
+            ("", "Без звука"),
+        ];
+        let sound_row = row(
+            t,
+            &t!("extras-calendar-sound"),
+            "",
+            div()
+                .flex()
+                .items_center()
+                .gap(dp(4.))
+                .children(sounds.into_iter().enumerate().map(|(i, (val, label))| {
+                    let active = cur_sound == val;
+                    let val_s = val.to_string();
+                    div()
+                        .id(("cal-sound", i))
+                        .px(dp(8.))
+                        .h(dp(26.))
+                        .rounded(dp(7.))
+                        .border_1()
+                        .border_color(if active { t.violet } else { t.border })
+                        .bg(if active {
+                            t.violet.opacity(0.14)
+                        } else {
+                            t.surface
+                        })
+                        .hover(move |s| if active { s } else { s.bg(hover) })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(dp(11.5))
+                        .text_color(if active { t.violet } else { t.text2 })
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cal_prefs.meeting_sound = val_s.clone();
+                            crate::calendar_prefs::save(&this.cal_prefs);
+                            crate::meeting_alert::play_sound_named(&val_s);
+                            cx.notify();
+                        }))
+                })),
+        );
+
+        let mut cal_rows: Vec<AnyElement> = Vec::new();
+        if self.cal_sources.is_empty() {
+            cal_rows.push(
+                div()
+                    .p(dp(14.))
+                    .text_size(dp(12.5))
+                    .text_color(t.text3)
+                    .child("Нет доступных календарей (проверьте разрешение macOS для Nimbra)")
+                    .into_any_element(),
+            );
+        } else {
+            for (i, src) in self.cal_sources.clone().into_iter().enumerate() {
+                let visible = !self.cal_prefs.hidden_calendars.contains(&src.id);
+                let dot = src
+                    .color
+                    .as_deref()
+                    .and_then(crate::theme::hex_color)
+                    .unwrap_or(t.violet);
+                let cal_id = src.id.clone();
+                cal_rows.push(row_with(
+                    t,
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(dp(8.))
+                        .child(div().size(dp(8.)).rounded_full().bg(dot))
+                        .child(
+                            div()
+                                .text_size(dp(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(src.title),
+                        )
+                        .into_any_element(),
+                    "",
+                    switch(t, visible)
+                        .id(("cal-vis", i))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(pos) = this
+                                .cal_prefs
+                                .hidden_calendars
+                                .iter()
+                                .position(|x| x == &cal_id)
+                            {
+                                this.cal_prefs.hidden_calendars.remove(pos);
+                            } else {
+                                this.cal_prefs.hidden_calendars.push(cal_id.clone());
+                            }
+                            crate::calendar_prefs::save(&this.cal_prefs);
+                            cx.notify();
+                        })),
+                ));
+            }
+        }
+
+        let mut groups = vec![
+            group(t, Some("Оповещения о созвонах"), vec![lead_row, sound_row]),
+            group(t, Some(&t!("extras-calendar-visible")), cal_rows),
+        ];
+
+        // Exchange Out-of-Office (Auto-reply) section when an EWS account is configured.
+        let ews_acc = {
+            let n = self.owner.read(cx);
+            n.settings
+                .accounts
+                .iter()
+                .find(|a| a.kind() == nimbra_core::accounts::Kind::Ews)
+                .map(|a| (a.id.clone(), a.email.clone(), n.client_for(Some(&a.id))))
+        };
+        if let Some((ews_id, ews_email, Some(client))) = ews_acc {
+            if self.oof_loaded_for.as_deref() != Some(ews_id.as_str()) {
+                self.oof_loaded_for = Some(ews_id.clone());
+                let c = client.clone();
+                cx.spawn(async move |this, cx| {
+                    let loaded = cx
+                        .background_executor()
+                        .spawn(async move { c.out_of_office() })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if let Ok(Some(oof)) = loaded {
+                            this.oof_enabled = oof.enabled;
+                            this.oof_text.update(cx, |inp, cx| {
+                                inp.set(oof.internal_reply, usize::MAX, cx)
+                            });
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            let c_save = client.clone();
+            let oof_card = div()
+                .p(dp(14.))
+                .flex()
+                .flex_col()
+                .gap(dp(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(dp(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(format!("{} ({ews_email})", t!("extras-oof-enabled"))),
+                        )
+                        .child(
+                            switch(t, self.oof_enabled)
+                                .id("oof-toggle")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.oof_enabled = !this.oof_enabled;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(dp(34.))
+                        .px(dp(10.))
+                        .rounded(dp(8.))
+                        .bg(t.surface)
+                        .border_1()
+                        .border_color(t.border)
+                        .flex()
+                        .items_center()
+                        .text_size(dp(13.))
+                        .child(self.oof_text.clone()),
+                )
+                .children(self.oof_status.clone().map(|s| {
+                    div().text_size(dp(12.)).text_color(t.text2).child(s)
+                }))
+                .child(
+                    button(t, ButtonKind::Primary, &t!("extras-oof-save"), None)
+                        .id("oof-save-btn")
+                        .press_soft()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let text = this.oof_text.read(cx).text().trim().to_string();
+                            let oof = nimbra_core::mail::OutOfOffice {
+                                enabled: this.oof_enabled,
+                                internal_reply: text.clone(),
+                                external_reply: text,
+                            };
+                            let client = c_save.clone();
+                            this.oof_status = Some("Сохраняю на Exchange…".into());
+                            cx.notify();
+                            cx.spawn(async move |this, cx| {
+                                let res = cx
+                                    .background_executor()
+                                    .spawn(async move { client.set_out_of_office(&oof) })
+                                    .await;
+                                let _ = this.update(cx, |this, cx| {
+                                    this.oof_status = Some(match res {
+                                        Ok(true) => "Автоответ сохранён на Exchange".into(),
+                                        Ok(false) => "Сервер не поддерживает автоответ".into(),
+                                        Err(e) => format!("Ошибка сохранения: {e}").into(),
+                                    });
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        })),
+                )
+                .into_any_element();
+            groups.push(group(t, Some(&t!("extras-oof-title")), vec![oof_card]));
+        }
+
+        groups
     }
 
     fn privacy(&mut self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds, signs, installs Nimbra.app into /Applications, cleans debug build cache, and relaunches it.
 # Flags:
+#   --fast      Build with `dev-fast` profile (no LTO, 16 codegen units — much faster local rebuilds).
 #   --clean     Remove the entire target/ directory after installing (saves maximum disk space).
 #   --no-build  Install existing target/bundle/Nimbra.app without rebuilding.
 set -euo pipefail
@@ -11,6 +12,7 @@ CLEAN_ALL=0
 DO_BUILD=1
 for arg in "$@"; do
   case "$arg" in
+    --fast) export NIMBRA_CARGO_PROFILE="dev-fast" ;;
     --clean) CLEAN_ALL=1 ;;
     --no-build) DO_BUILD=0 ;;
     *) echo "Unknown option: $arg" >&2; exit 1 ;;

@@ -167,6 +167,8 @@ pub struct Client {
     conv_groups: Mutex<HashMap<String, Vec<String>>>,
     /// Reverse lookup: raw `ConversationId` -> canonical thread key (`conv:<PrimaryId>`).
     conv_alias: Mutex<HashMap<String, String>>,
+    /// Cached sender `(display_name, email_address)` per conversation thread key (`conv:<id>`).
+    conv_sender: Mutex<HashMap<String, (String, String)>>,
     /// Account's encrypted store, for persisting `conv_groups` across restarts.
     store: Mutex<Option<Arc<Store>>>,
     /// In-memory cache of `ResolveNames` (GAL) queries.
@@ -196,6 +198,7 @@ impl Client {
             item_to_conv: Mutex::new(HashMap::new()),
             conv_groups: Mutex::new(HashMap::new()),
             conv_alias: Mutex::new(HashMap::new()),
+            conv_sender: Mutex::new(HashMap::new()),
             store: Mutex::new(None),
             gal_cache: Mutex::new(HashMap::new()),
         }
@@ -964,12 +967,106 @@ impl Client {
             self.remember_conv_group(&summary.id, conv_ids);
             rows.push(summary);
         }
+        // Batch-resolve sender email addresses for Exchange conversations so avatars,
+        // email-domain rules, and "Create rule…" work without opening each thread first.
+        self.fill_conversation_senders(&mut rows);
         let next = if raw_count >= limit {
             Some((offset + raw_count).to_string())
         } else {
             None
         };
         Ok((rows, next))
+    }
+
+    /// Populates `sender_address` (and `brand_domain`) on `FindConversation` summaries via
+    /// cached values or one batched `GetItem` (`IdOnly` + `message:From`) SOAP call.
+    fn fill_conversation_senders(&self, rows: &mut [Summary]) {
+        let mut need: Vec<(usize, String)> = Vec::new();
+        {
+            let senders = self
+                .conv_sender
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let conv_items = self
+                .conv_items
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (idx, row) in rows.iter_mut().enumerate() {
+                if !row.sender_address.is_empty() {
+                    continue;
+                }
+                if let Some((name, addr)) = senders.get(&row.id) {
+                    if !addr.is_empty() {
+                        row.sender_address = addr.clone();
+                        row.senders = vec![addr.to_ascii_lowercase()];
+                        if row.sender.is_empty() && !name.is_empty() {
+                            row.sender = name.clone();
+                        }
+                        continue;
+                    }
+                }
+                if let Some(newest_item) = conv_items.get(&row.id).and_then(|v| v.last()) {
+                    need.push((idx, newest_item.clone()));
+                }
+            }
+        }
+        if need.is_empty() {
+            return;
+        }
+        let item_ids: Vec<String> = need.iter().map(|(_, iid)| iid.clone()).collect();
+        let mut resolved: HashMap<String, Person> = HashMap::new();
+        for chunk in item_ids.chunks(50) {
+            let ids_xml = item_ids_xml(chunk);
+            let body = format!(
+                r#"<m:GetItem>
+  <m:ItemShape>
+    <t:BaseShape>IdOnly</t:BaseShape>
+    <t:AdditionalProperties>
+      <t:FieldURI FieldURI="message:From"/>
+    </t:AdditionalProperties>
+  </m:ItemShape>
+  <m:ItemIds>{ids_xml}</m:ItemIds>
+</m:GetItem>"#
+            );
+            let Ok(xml) = self.soap(&body) else {
+                continue;
+            };
+            let Ok(doc) = roxmltree::Document::parse(&xml) else {
+                continue;
+            };
+            for node in doc.descendants().filter(|n| is_mail_node(*n)) {
+                if let Some(iid) = item_id(node)
+                    && let Some(from) = node
+                        .children()
+                        .find(|c| c.has_tag_name("From"))
+                        .and_then(parse_mailbox)
+                    && !from.address.is_empty()
+                {
+                    resolved.insert(iid, from);
+                }
+            }
+        }
+        if resolved.is_empty() {
+            return;
+        }
+        let mut cache = self
+            .conv_sender
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache.len() > 3000 {
+            cache.clear();
+        }
+        for (idx, iid) in need {
+            if let Some(person) = resolved.get(&iid) {
+                let row = &mut rows[idx];
+                row.sender_address = person.address.clone();
+                row.senders = vec![person.address.to_ascii_lowercase()];
+                if row.sender.is_empty() && !person.name.is_empty() {
+                    row.sender = person.name.clone();
+                }
+                cache.insert(row.id.clone(), (person.name.clone(), person.address.clone()));
+            }
+        }
     }
 
     fn build_message_xml(&self, outgoing: &Outgoing) -> String {
@@ -981,6 +1078,8 @@ impl Client {
         let to_xml = recipients_xml("ToRecipients", &outgoing.to);
         let cc_xml = recipients_xml("CcRecipients", &outgoing.cc);
         let bcc_xml = recipients_xml("BccRecipients", &outgoing.bcc);
+        // Exchange XSD (types.xsd): <t:InReplyTo> belongs to ItemType and MUST precede
+        // MessageType elements such as <t:ToRecipients>, while <t:References> follows them.
         let in_reply_to = outgoing
             .reply
             .as_ref()
@@ -1002,10 +1101,10 @@ impl Client {
             r#"<t:Message>
       <t:Subject>{subject}</t:Subject>
       <t:Body BodyType="{body_type}">{}</t:Body>
+      {in_reply_to}
       {to_xml}
       {cc_xml}
       {bcc_xml}
-      {in_reply_to}
       {references}
     </t:Message>"#,
             xml_escape(body_content)
@@ -1089,6 +1188,10 @@ impl Provider for Client {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.conv_sender
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     fn keep_rows_in(&self, store: &Arc<Store>) {
@@ -1149,7 +1252,32 @@ impl Provider for Client {
         }
         let offset: usize = page.and_then(|p| p.parse().ok()).unwrap_or(0);
         let max_entries = limit.clamp(1, 100);
-        let (label_tag, folder_xml) = self.folder_xml_for(base, label_id)?;
+        let (label_tag, folder_xml) = if matches!(base, View::Search | View::AllMail | View::Starred)
+        {
+            let mut xml = String::from(
+                r#"<t:DistinguishedFolderId Id="inbox"/><t:DistinguishedFolderId Id="sentitems"/>"#,
+            );
+            if let Ok(arch_xml) = self.archive_folder_xml() {
+                xml.push_str(&arch_xml);
+            }
+            if base == View::Search
+                && let Ok(folders) = self.user_folders()
+            {
+                for f in folders.iter().take(20) {
+                    xml.push_str(&format!(r#"<t:FolderId Id="{}"/>"#, xml_escape(&f.id)));
+                }
+            }
+            (
+                match base {
+                    View::AllMail => "ALL",
+                    View::Starred => "STARRED",
+                    _ => "SEARCH",
+                },
+                xml,
+            )
+        } else {
+            self.folder_xml_for(base, label_id)?
+        };
         let effective_label = if label_tag == "LABEL" {
             label_id.unwrap_or("INBOX").to_string()
         } else {
@@ -1157,8 +1285,8 @@ impl Provider for Client {
         };
 
         // Use native Exchange conversation grouping for standard folders & labels.
-        // Drafts stay per-item so each draft keeps its exact ItemId for editing/sending.
-        if !matches!(base, View::Drafts | View::Starred | View::Search) {
+        // Drafts, Starred, Search, and AllMail query across parent folders directly.
+        if !matches!(base, View::Drafts | View::Starred | View::Search | View::AllMail) {
             return self.list_conversations(&folder_xml, &effective_label, max_entries, offset);
         }
 
@@ -1835,7 +1963,152 @@ impl Provider for Client {
     }
 
     fn unread_elsewhere(&self) -> Result<u32> {
-        Ok(0)
+        let folders = self.user_folders()?;
+        if folders.is_empty() {
+            return Ok(0);
+        }
+        let archive_id = self
+            .system_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get("archive")
+            .cloned();
+        let ids: Vec<String> = folders
+            .into_iter()
+            .filter(|f| {
+                archive_id.as_deref() != Some(f.id.as_str())
+                    && !f.name.eq_ignore_ascii_case("Archive")
+                    && f.name != "Архив"
+            })
+            .map(|f| f.id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let counts = self.counts(&ids);
+        Ok(counts.values().map(|(unread, _)| *unread).sum())
+    }
+
+    fn empty_bin(&self, bin: crate::mail::Bin) -> Result<usize> {
+        let folder_id = match bin {
+            crate::mail::Bin::Trash => "deleteditems",
+            crate::mail::Bin::Spam => "junkemail",
+        };
+        let body = format!(
+            r#"<m:EmptyFolder DeleteType="HardDelete" DeleteSubFolders="true">
+  <m:FolderIds><t:DistinguishedFolderId Id="{folder_id}"/></m:FolderIds>
+</m:EmptyFolder>"#
+        );
+        let xml = self.soap(&body)?;
+        check_soap_ok(&xml)?;
+        self.bump_writes();
+        Ok(1)
+    }
+
+    fn rsvp_invite(&self, message_id: &str, status: &str) -> Result<bool> {
+        let raw_id = if message_id.starts_with(CONV_PREFIX) {
+            let items = self.resolve_thread_items(message_id)?;
+            let Some(last) = items.into_iter().last() else {
+                return Ok(false);
+            };
+            last
+        } else {
+            message_id.to_string()
+        };
+        // Exchange requires a fresh ChangeKey for calendar response objects.
+        let xml = self.fetch_message_node(&raw_id, false)?;
+        let doc = roxmltree::Document::parse(&xml)?;
+        let Some(req_node) = doc
+            .descendants()
+            .find(|n| n.has_tag_name("MeetingRequest"))
+        else {
+            // Regular mail with an `.ics` attachment (not a native Exchange MeetingRequest):
+            // fall back to sending a standard iTIP REPLY email.
+            return Ok(false);
+        };
+        let Some(id_node) = req_node.children().find(|c| c.has_tag_name("ItemId")) else {
+            return Ok(false);
+        };
+        let Some(item_id_val) = id_node.attribute("Id") else {
+            return Ok(false);
+        };
+        let Some(change_key) = id_node.attribute("ChangeKey") else {
+            return Ok(false);
+        };
+        let tag = match status {
+            "ACCEPTED" => "AcceptItem",
+            "TENTATIVE" => "TentativelyAcceptItem",
+            "DECLINED" => "DeclineItem",
+            _ => return Ok(false),
+        };
+        let body = format!(
+            r#"<m:CreateItem MessageDisposition="SendAndSaveCopy">
+  <m:Items>
+    <t:{tag}>
+      <t:ReferenceItemId Id="{}" ChangeKey="{}"/>
+    </t:{tag}>
+  </m:Items>
+</m:CreateItem>"#,
+            xml_escape(item_id_val),
+            xml_escape(change_key)
+        );
+        let resp = self.soap(&body)?;
+        check_soap_ok(&resp)?;
+        self.bump_writes();
+        Ok(true)
+    }
+
+    fn out_of_office(&self) -> Result<Option<crate::mail::OutOfOffice>> {
+        let body = format!(
+            r#"<m:GetUserOofSettingsRequest>
+  <t:Mailbox><t:Address>{}</t:Address></t:Mailbox>
+</m:GetUserOofSettingsRequest>"#,
+            xml_escape(&self.email)
+        );
+        let xml = self.soap(&body)?;
+        check_soap_ok(&xml)?;
+        let doc = roxmltree::Document::parse(&xml)?;
+        let state = doc
+            .descendants()
+            .find(|n| n.has_tag_name("OofState"))
+            .and_then(|n| n.text())
+            .unwrap_or("Disabled");
+        let internal = doc
+            .descendants()
+            .find(|n| n.has_tag_name("InternalReply"))
+            .and_then(|n| child_text(n, "Message"))
+            .unwrap_or_default();
+        let external = doc
+            .descendants()
+            .find(|n| n.has_tag_name("ExternalReply"))
+            .and_then(|n| child_text(n, "Message"))
+            .unwrap_or_default();
+        Ok(Some(crate::mail::OutOfOffice {
+            enabled: !state.eq_ignore_ascii_case("Disabled"),
+            internal_reply: internal,
+            external_reply: external,
+        }))
+    }
+
+    fn set_out_of_office(&self, oof: &crate::mail::OutOfOffice) -> Result<bool> {
+        let state = if oof.enabled { "Enabled" } else { "Disabled" };
+        let body = format!(
+            r#"<m:SetUserOofSettingsRequest>
+  <t:Mailbox><t:Address>{}</t:Address></t:Mailbox>
+  <t:UserOofSettings>
+    <t:OofState>{state}</t:OofState>
+    <t:ExternalAudience>All</t:ExternalAudience>
+    <t:InternalReply><t:Message>{}</t:Message></t:InternalReply>
+    <t:ExternalReply><t:Message>{}</t:Message></t:ExternalReply>
+  </t:UserOofSettings>
+</m:SetUserOofSettingsRequest>"#,
+            xml_escape(&self.email),
+            xml_escape(&oof.internal_reply),
+            xml_escape(&oof.external_reply)
+        );
+        let xml = self.soap(&body)?;
+        check_soap_ok(&xml)?;
+        Ok(true)
     }
 
     fn resolve_names(&self, query: &str) -> Result<Vec<Person>> {

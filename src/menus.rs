@@ -37,6 +37,7 @@ pub(super) enum RowAction {
     ReportSpam,
     OpenInGmail,
     CreateRule,
+    CreateEvent,
     /// Searches for mail related to the thread (`finder::Related`).
     Find(super::finder::Related),
 }
@@ -56,6 +57,7 @@ impl RowAction {
             RowAction::ReportSpam => ("ban", t!("actions-menu-report-spam")),
             RowAction::OpenInGmail => ("link", t!("actions-menu-open-in-gmail")),
             RowAction::CreateRule => ("folder-input", "Создать правило…".into()),
+            RowAction::CreateEvent => ("calendar", "Создать встречу…".into()),
             RowAction::Find(related) => (related_icon(related), t!("actions-menu-find-subject")),
         }
     }
@@ -1974,6 +1976,9 @@ impl Nimbra {
                 }
                 if !many && !self.is_demo() {
                     actions.push(RowAction::CreateRule);
+                    if crate::calendar_macos::available() {
+                        actions.push(RowAction::CreateEvent);
+                    }
                 }
                 // Outlook's Find Related, for one thread: what it would search is said.
                 let person = (!many)
@@ -2707,7 +2712,7 @@ impl Nimbra {
             RowAction::Trash | RowAction::DeleteForever => self.trash(cx),
             RowAction::ReportSpam => self.remove_selected(mail::Change::Spam, cx),
             // Offered for one thread only.
-            RowAction::OpenInGmail | RowAction::CreateRule | RowAction::Find(_) => {}
+            RowAction::OpenInGmail | RowAction::CreateRule | RowAction::CreateEvent | RowAction::Find(_) => {}
         }
     }
 
@@ -2749,6 +2754,7 @@ impl Nimbra {
             }
             RowAction::OpenInGmail => self.open_in_gmail_at(row, cx),
             RowAction::CreateRule => self.open_rule_for_row(row, cx),
+            RowAction::CreateEvent => self.create_event_from_row(row, cx),
             RowAction::Find(related) => self.find_related(row, related, cx),
         }
         cx.notify();

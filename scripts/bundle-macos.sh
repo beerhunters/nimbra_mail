@@ -8,12 +8,13 @@ cd "$(dirname "$0")/.."
 # NIMBRA_MAC_TARGET (x86_64-apple-darwin) builds for that kind of Mac instead of this one,
 # into target/bundle-<target>: the Intel Macs' build.
 TARGET="${NIMBRA_MAC_TARGET:-}"
+PROFILE="${NIMBRA_CARGO_PROFILE:-release}"
 if [ -n "$TARGET" ]; then
   APP="target/bundle-$TARGET/Nimbra.app"
-  BIN="target/$TARGET/release/nimbra"
+  BIN="target/$TARGET/$PROFILE/nimbra"
 else
   APP="target/bundle/Nimbra.app"
-  BIN="target/release/nimbra"
+  BIN="target/$PROFILE/nimbra"
 fi
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 
@@ -58,9 +59,9 @@ if [ -n "$TARGET" ]; then
   # Rustup's toolchain: Homebrew's Rust, often first on PATH, builds only for this Mac.
   export PATH="$HOME/.cargo/bin:$PATH"
   rustup target add "$TARGET" >/dev/null
-  cargo build --release --target "$TARGET"
+  cargo build --profile "$PROFILE" --target "$TARGET"
 else
-  cargo build --release
+  cargo build --profile "$PROFILE"
 fi
 
 rm -rf "$APP"

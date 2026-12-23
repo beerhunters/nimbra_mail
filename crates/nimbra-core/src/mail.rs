@@ -2198,6 +2198,20 @@ pub trait Provider: Send + Sync {
     fn resolve_names(&self, _query: &str) -> Result<Vec<Person>> {
         Ok(Vec::new())
     }
+    /// Native provider RSVP for a calendar invitation (`status`: `"ACCEPTED"`, `"TENTATIVE"`,
+    /// or `"DECLINED"`). Returns `Ok(true)` when handled natively (e.g. Exchange EWS),
+    /// or `Ok(false)` to fall back to sending an iTIP `METHOD:REPLY` `.ics` email.
+    fn rsvp_invite(&self, _message_id: &str, _status: &str) -> Result<bool> {
+        Ok(false)
+    }
+    /// Reads the account's Out-of-Office auto-reply settings (supported by Exchange EWS).
+    fn out_of_office(&self) -> Result<Option<OutOfOffice>> {
+        Ok(None)
+    }
+    /// Updates the account's Out-of-Office auto-reply settings (supported by Exchange EWS).
+    fn set_out_of_office(&self, _oof: &OutOfOffice) -> Result<bool> {
+        Ok(false)
+    }
     /// A page of the newest messages' people, in Sent (`sent`) or of the mail that came in,
     /// and where the next page starts: only the headers that name people. Nothing where
     /// the provider has no way to ask.
@@ -2208,6 +2222,14 @@ pub trait Provider: Send + Sync {
     fn contacts(&self) -> Option<&std::sync::Arc<crate::contacts::Contacts>> {
         None
     }
+}
+
+/// Server-side Out-of-Office auto-reply configuration (Exchange EWS).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutOfOffice {
+    pub enabled: bool,
+    pub internal_reply: String,
+    pub external_reply: String,
 }
 
 /// The connection the app holds for an account.

@@ -10,22 +10,26 @@ use chrono::{Local, TimeZone};
 use gpui::{
     App, AppContext, Context, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, WindowBounds, WindowKind, WindowOptions, div,
-    point, px, size,
+    point, size,
 };
 
 use crate::calendar_macos::{self, Access, CalendarEvent};
 use crate::theme::{SANS, Theme};
+use crate::ui::dp;
 
-/// Alert 2 minutes before the meeting starts.
-const LEAD_SECS: i64 = 120;
 /// Poll macOS Calendar every 20 seconds on a background thread (or sooner on EventKit change).
 const POLL_SECS: u64 = 20;
 /// Snooze duration when clicking «1 мин».
 const SNOOZE_SECS: u64 = 60;
-/// Popup card size (points) plus transparent margin for shadow.
+/// Popup card size (design points) plus transparent margin for shadow.
 const CARD_W: f32 = 360.;
 const CARD_H: f32 = 132.;
 const MARGIN: f32 = 16.;
+
+fn lead_secs() -> i64 {
+    let mins = crate::calendar_prefs::load().lead_mins.clamp(1, 30);
+    (mins * 60) as i64
+}
 
 static NEXT_MEETING: LazyLock<Mutex<Option<CalendarEvent>>> = LazyLock::new(|| Mutex::new(None));
 
@@ -46,9 +50,10 @@ pub fn start(cx: &mut App) {
         let now = Local::now().timestamp();
         let sample = CalendarEvent {
             id: format!("test:{now}"),
+            calendar_id: String::new(),
             title: "Еженедельный созвон команды".to_string(),
-            start_ts: now + LEAD_SECS,
-            end_ts: now + LEAD_SECS + 1800,
+            start_ts: now + lead_secs(),
+            end_ts: now + lead_secs() + 1800,
             link: crate::meeting_links::MeetingLink {
                 url: "https://us02web.zoom.us/j/81234567890".to_string(),
                 provider: crate::meeting_links::Provider::Zoom,
@@ -86,6 +91,12 @@ pub fn start(cx: &mut App) {
                 .background_executor()
                 .spawn(async { calendar_macos::upcoming_meetings(3600.0) })
                 .await;
+            let prefs = crate::calendar_prefs::load();
+            let events: Vec<CalendarEvent> = events
+                .into_iter()
+                .filter(|ev| !prefs.hidden_calendars.contains(&ev.calendar_id))
+                .collect();
+            let lead = (prefs.lead_mins.clamp(1, 30) * 60) as i64;
             let now = Local::now().timestamp();
 
             // Update the cached next meeting for the sidebar pill.
@@ -135,7 +146,7 @@ pub fn start(cx: &mut App) {
             }
             for event in events {
                 let until = event.start_ts - now;
-                if (-60..=LEAD_SECS).contains(&until) && alerted.insert(event.id.clone()) {
+                if (-60..=lead).contains(&until) && alerted.insert(event.id.clone()) {
                     let _ = cx.update(|cx| alert_for(event, cx));
                 }
             }
@@ -178,14 +189,19 @@ fn countdown_text(start_ts: i64) -> String {
 
 #[cfg(target_os = "macos")]
 #[allow(unexpected_cfgs)]
-fn play_meeting_chime() {
+pub fn play_sound_named(name: &str) {
+    if name.trim().is_empty() {
+        return;
+    }
     use objc::runtime::Object;
     use objc::{class, msg_send, sel, sel_impl};
+    let Ok(cname) = std::ffi::CString::new(name.trim()) else {
+        return;
+    };
     unsafe {
         objc::rc::autoreleasepool(|| {
-            let name = c"Glass";
             let ns_name: *mut Object =
-                msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
+                msg_send![class!(NSString), stringWithUTF8String: cname.as_ptr()];
             let sound: *mut Object = msg_send![class!(NSSound), soundNamed: ns_name];
             if !sound.is_null() {
                 let _: bool = msg_send![sound, play];
@@ -195,7 +211,12 @@ fn play_meeting_chime() {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn play_meeting_chime() {}
+pub fn play_sound_named(_name: &str) {}
+
+fn play_meeting_chime() {
+    let sound = crate::calendar_prefs::load().meeting_sound;
+    play_sound_named(&sound);
+}
 
 fn time_range(start_ts: i64, end_ts: i64) -> String {
     let fmt = |ts: i64| {
@@ -211,21 +232,22 @@ fn time_range(start_ts: i64, end_ts: i64) -> String {
 }
 
 fn open_popup(event: CalendarEvent, cx: &mut App) {
+    let slot = crate::popup_stack::PopupSlot::acquire(CARD_H);
     let win_w = CARD_W + MARGIN * 2.;
     let win_h = CARD_H + MARGIN * 2.;
     let display = cx.primary_display();
     let (display_id, origin) = match display {
         Some(d) => {
             let b = d.bounds();
-            let x = b.origin.x + b.size.width - px(win_w) - px(12.);
-            let y = b.origin.y + px(36.);
+            let x = b.origin.x + b.size.width - gpui::px(win_w) - gpui::px(12.);
+            let y = b.origin.y + gpui::px(36. + slot.top_offset);
             (Some(d.id()), point(x, y))
         }
-        None => (None, point(px(40.), px(40.))),
+        None => (None, point(gpui::px(40.), gpui::px(40. + slot.top_offset))),
     };
     let bounds = gpui::Bounds {
         origin,
-        size: size(px(win_w), px(win_h)),
+        size: size(gpui::px(win_w), gpui::px(win_h)),
     };
     let _ = cx.open_window_sync(
         WindowOptions {
@@ -243,7 +265,7 @@ fn open_popup(event: CalendarEvent, cx: &mut App) {
         |window, cx| {
             crate::blur::no_window_shadow(window);
             float_above_all(window);
-            cx.new(|cx| MeetingAlertView::new(event, window, cx))
+            cx.new(|cx| MeetingAlertView::new(event, slot, window, cx))
         },
     );
 }
@@ -273,10 +295,16 @@ struct MeetingAlertView {
     countdown: SharedString,
     range: SharedString,
     urgent: bool,
+    _slot: crate::popup_stack::PopupSlot,
 }
 
 impl MeetingAlertView {
-    fn new(event: CalendarEvent, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        event: CalendarEvent,
+        slot: crate::popup_stack::PopupSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let start_ts = event.start_ts;
         let now = Local::now().timestamp();
         let mut chimed = now >= start_ts;
@@ -323,6 +351,7 @@ impl MeetingAlertView {
             countdown,
             range,
             urgent,
+            _slot: slot,
         }
     }
 }
@@ -341,19 +370,24 @@ impl Render for MeetingAlertView {
 
         div()
             .size_full()
-            .p(px(MARGIN))
+            .p(dp(MARGIN))
             .font_family(SANS)
+            .on_key_down(|ev, window, _| {
+                if ev.keystroke.key == "escape" {
+                    window.remove_window();
+                }
+            })
             .child(
                 div()
-                    .w(px(CARD_W))
-                    .h(px(CARD_H))
-                    .rounded(px(14.))
+                    .w(dp(CARD_W))
+                    .h(dp(CARD_H))
+                    .rounded(dp(14.))
                     .bg(t.raised)
                     .border_1()
                     .border_color(t.border_strong)
                     .shadow_lg()
-                    .px(px(16.))
-                    .py(px(13.))
+                    .px(dp(16.))
+                    .py(dp(13.))
                     .flex()
                     .flex_col()
                     .justify_between()
@@ -361,7 +395,7 @@ impl Render for MeetingAlertView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.))
+                            .gap(dp(4.))
                             .child(
                                 div()
                                     .flex()
@@ -369,14 +403,14 @@ impl Render for MeetingAlertView {
                                     .justify_between()
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(dp(11.5))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(t.violet)
                                             .child(provider),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(dp(11.5))
                                             .font_weight(if self.urgent {
                                                 gpui::FontWeight::SEMIBOLD
                                             } else {
@@ -388,7 +422,7 @@ impl Render for MeetingAlertView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(14.))
+                                    .text_size(dp(14.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text)
                                     .overflow_hidden()
@@ -401,20 +435,20 @@ impl Render for MeetingAlertView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(dp(8.))
                             .child(
                                 div()
                                     .id("meeting-join-btn")
                                     .flex_1()
-                                    .h(px(32.))
-                                    .rounded(px(8.))
+                                    .h(dp(32.))
+                                    .rounded(dp(8.))
                                     .bg(t.violet)
                                     .hover(|s| s.opacity(0.9))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(13.))
+                                    .text_size(dp(13.))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(gpui::white())
                                     .child("Подключиться")
@@ -426,9 +460,9 @@ impl Render for MeetingAlertView {
                             .child(
                                 div()
                                     .id("meeting-snooze-btn")
-                                    .px(px(11.))
-                                    .h(px(32.))
-                                    .rounded(px(8.))
+                                    .px(dp(11.))
+                                    .h(dp(32.))
+                                    .rounded(dp(8.))
                                     .bg(t.hover)
                                     .border_1()
                                     .border_color(t.border)
@@ -437,7 +471,7 @@ impl Render for MeetingAlertView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(12.5))
+                                    .text_size(dp(12.5))
                                     .text_color(t.text2)
                                     .child("1 мин")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -455,9 +489,9 @@ impl Render for MeetingAlertView {
                             .child(
                                 div()
                                     .id("meeting-dismiss-btn")
-                                    .px(px(12.))
-                                    .h(px(32.))
-                                    .rounded(px(8.))
+                                    .px(dp(12.))
+                                    .h(dp(32.))
+                                    .rounded(dp(8.))
                                     .bg(t.hover)
                                     .border_1()
                                     .border_color(t.border)
@@ -466,7 +500,7 @@ impl Render for MeetingAlertView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(12.5))
+                                    .text_size(dp(12.5))
                                     .text_color(t.text2)
                                     .child("Закрыть")
                                     .on_click(cx.listener(|_, _, window, _| {

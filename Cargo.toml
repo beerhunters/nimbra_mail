@@ -148,6 +148,13 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+# Faster local rebuilds (used by `./scripts/install-local.sh --fast`).
+[profile.dev-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = "symbols"
+
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 wry = "0.58"
 

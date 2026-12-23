@@ -231,6 +231,9 @@ impl Nimbra {
     fn switch_mailbox(&mut self, view: View, now: bool, cx: &mut Context<Self>) {
         self.leave_sidebar(cx);
         self.show_list(true, cx);
+        if self.mailbox != view {
+            self.attachments_only = false;
+        }
         // Chosen now: where the window was last time no longer matters, nor a thread asked
         // for before (a notification's sets it again after switching).
         self.restore_place = None;
@@ -1684,27 +1687,29 @@ impl Nimbra {
                     .unwrap_or_default();
                 let account_for_rules = account.clone();
                 // User rules and blocked senders' mail are moved away first, and never notify.
-                let (fresh, summaries, matched_rules) = cx
+                let (fresh, summaries, rule_hits) = cx
                     .background_executor()
                     .spawn(async move {
-                        let (fresh, matched_rules) = nimbra_core::rules::apply_to_incoming(
+                        let (fresh, rule_hits) = nimbra_core::rules::apply_to_incoming(
                             &*client,
                             &account_for_rules,
                             fresh,
                             &rules,
                         );
-                        if matched_rules > 0 {
-                            eprintln!("nimbra: rules matched {matched_rules} incoming thread(s)");
+                        let matched_total: u64 = rule_hits.values().sum();
+                        if matched_total > 0 {
+                            eprintln!("nimbra: rules matched {matched_total} incoming hit(s)");
                         }
                         // Sender and subject for the first few; the rest are summed up.
                         let news = news_of(&*client, store.as_deref(), &fresh, filed, notify_filed);
                         let rows = arrivals(&*client, &news, &fresh);
                         let faces = faces_of(&news.named, pictures.as_ref());
-                        (news.fresh, (news.named, rows, faces), matched_rules)
+                        (news.fresh, (news.named, rows, faces), rule_hits)
                     })
                     .await;
-                if matched_rules > 0 {
+                if !rule_hits.is_empty() {
                     let _ = this.update(cx, |this, cx| {
+                        this.record_rule_hits(rule_hits, cx);
                         this.sync_owed = true;
                         this.refresh(cx);
                     });
@@ -1762,7 +1767,24 @@ impl Nimbra {
         .detach();
     }
 
-    /// Applies all active user rules to the current Inbox of every connected account.
+    /// Records matched hit counters on rules and persists settings.
+    pub(super) fn record_rule_hits(&mut self, hits: HashMap<String, u64>, cx: &mut Context<Self>) {
+        if hits.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for rule in &mut self.settings.rules {
+            if let Some(n) = hits.get(&rule.id) {
+                rule.hit_count = rule.hit_count.saturating_add(*n);
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_settings(cx);
+        }
+    }
+
+    /// Applies all active user rules across Inbox and Archive of every connected account.
     pub(super) fn apply_rules_now(&mut self, cx: &mut Context<Self>) {
         let rules = self.settings.rules.clone();
         if !rules
@@ -1790,22 +1812,29 @@ impl Nimbra {
         self.notice = Some("Применяю правила ко всем письмам…".into());
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let total = cx
+            let (total, all_hits) = cx
                 .background_executor()
                 .spawn(async move {
                     let mut total = 0usize;
+                    let mut all_hits: HashMap<String, u64> = HashMap::new();
                     for (acc_id, client) in clients {
                         match nimbra_core::rules::apply_to_all_mail(&*client, &acc_id, &rules, 5) {
-                            Ok(n) => total += n,
+                            Ok((n, hits)) => {
+                                total += n;
+                                for (rid, cnt) in hits {
+                                    *all_hits.entry(rid).or_insert(0) += cnt;
+                                }
+                            }
                             Err(err) => {
                                 eprintln!("nimbra: apply rules for {acc_id} failed: {err}")
                             }
                         }
                     }
-                    total
+                    (total, all_hits)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.record_rule_hits(all_hits, cx);
                 this.notice = Some(if total == 0 {
                     "Подходящих писем не найдено".into()
                 } else {
@@ -1923,16 +1952,17 @@ impl Nimbra {
                                     Err(error) => return Err(error),
                                 },
                             };
-                            let (fresh, matched_rules) = nimbra_core::rules::apply_to_incoming(
+                            let (fresh, rule_hits) = nimbra_core::rules::apply_to_incoming(
                                 &*client,
                                 &id_for_rules,
                                 fresh,
                                 &rules,
                             );
-                            if matched_rules > 0 {
+                            let matched_total: u64 = rule_hits.values().sum();
+                            if matched_total > 0 {
                                 changed = true;
                                 eprintln!(
-                                    "nimbra: rules matched {matched_rules} incoming thread(s)"
+                                    "nimbra: rules matched {matched_total} incoming hit(s)"
                                 );
                             }
                             // Its labels as its store last kept them, when not listed this
@@ -1973,6 +2003,7 @@ impl Nimbra {
                             });
                             anyhow::Ok((
                                 at, summaries, extra, changed, unread, woken, rows, faces, counts,
+                                rule_hits,
                             ))
                         })
                         .await;
@@ -1980,8 +2011,18 @@ impl Nimbra {
                         this.feed_checked(&id, checked.as_ref().err(), cx)
                     })
                     .ok();
-                    let Ok((at, summaries, extra, changed, unread, woken, rows, faces, counts)) =
-                        checked
+                    let Ok((
+                        at,
+                        summaries,
+                        extra,
+                        changed,
+                        unread,
+                        woken,
+                        rows,
+                        faces,
+                        counts,
+                        rule_hits,
+                    )) = checked
                     else {
                         continue; // offline or signed out: next time
                     };
@@ -1989,6 +2030,9 @@ impl Nimbra {
                     this.update(cx, |this, cx| {
                         if !this.others.contains_key(&id) {
                             return;
+                        }
+                        if !rule_hits.is_empty() {
+                            this.record_rule_hits(rule_hits, cx);
                         }
                         // Not over a change made here since it was asked.
                         if this.tally.fresh(&id, stamp) {

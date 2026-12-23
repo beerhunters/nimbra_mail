@@ -8,9 +8,17 @@
 use crate::meeting_links::MeetingLink;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalendarSource {
+    pub id: String,
+    pub title: String,
+    pub color: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CalendarEvent {
     /// Unique per occurrence (`<eventIdentifier>:<start_ts>`).
     pub id: String,
+    pub calendar_id: String,
     pub title: String,
     /// Unix timestamp in seconds.
     pub start_ts: i64,
@@ -23,6 +31,7 @@ pub struct CalendarEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CalendarItem {
     pub id: String,
+    pub calendar_id: String,
     pub title: String,
     pub start_ts: i64,
     pub end_ts: i64,
@@ -57,17 +66,44 @@ pub fn open_meeting_url(url: &str) {
 #[cfg(target_os = "macos")]
 #[allow(unexpected_cfgs)]
 mod macos {
-    use super::{Access, CalendarEvent, CalendarItem};
+    use super::{Access, CalendarEvent, CalendarItem, CalendarSource};
     use objc::runtime::{BOOL, Object, YES};
     use objc::{class, msg_send, sel, sel_impl};
-    use std::sync::Once;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Mutex, Once};
 
     #[link(name = "EventKit", kind = "framework")]
     unsafe extern "C" {}
 
     static CHANGE_GEN: AtomicU64 = AtomicU64::new(0);
     static OBSERVER_INIT: Once = Once::new();
+    /// Process-wide shared `EKEventStore` instance (Apple strongly discourages recreating
+    /// `EKEventStore` on every poll). Access is serialized through `STORE_LOCK`.
+    static SHARED_STORE: AtomicUsize = AtomicUsize::new(0);
+    static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+    unsafe fn shared_store() -> *mut Object {
+        let existing = SHARED_STORE.load(Ordering::Acquire);
+        if existing != 0 {
+            return existing as *mut Object;
+        }
+        unsafe {
+            let store: *mut Object = msg_send![class!(EKEventStore), new];
+            if !store.is_null() {
+                let prev = SHARED_STORE.compare_exchange(
+                    0,
+                    store as usize,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                if prev.is_err() {
+                    let _: () = msg_send![store, release];
+                    return SHARED_STORE.load(Ordering::Acquire) as *mut Object;
+                }
+            }
+            store
+        }
+    }
 
     /// Registers a process-wide observer for `EKEventStoreChangedNotification` so UI views
     /// and the meeting watcher can react immediately when macOS Calendar or Exchange events change.
@@ -77,13 +113,20 @@ mod macos {
         }
         OBSERVER_INIT.call_once(|| {
             let handler = block::ConcreteBlock::new(move |_note: *mut Object| {
+                if let Ok(_guard) = STORE_LOCK.try_lock() {
+                    let ptr = SHARED_STORE.load(Ordering::Acquire) as *mut Object;
+                    if !ptr.is_null() {
+                        unsafe {
+                            let _: () = msg_send![ptr, reset];
+                        }
+                    }
+                }
                 CHANGE_GEN.fetch_add(1, Ordering::Relaxed);
             })
             .copy();
             unsafe {
                 objc::rc::autoreleasepool(|| {
-                    // EventKit delivers change notifications only while an EKEventStore is alive.
-                    let store: *mut Object = msg_send![class!(EKEventStore), new];
+                    let store = shared_store();
                     if store.is_null() {
                         return;
                     }
@@ -97,7 +140,6 @@ mod macos {
                                      queue: nil
                                 usingBlock: &*handler
                     ];
-                    // Intentionally keep `store` and `_token` alive for the process lifetime.
                     std::mem::forget(handler);
                 });
             }
@@ -106,6 +148,107 @@ mod macos {
 
     pub fn change_generation() -> u64 {
         CHANGE_GEN.load(Ordering::Relaxed)
+    }
+
+    /// Lists all event calendars available on this Mac (for Settings › Calendar filtering).
+    pub fn list_calendars() -> Vec<CalendarSource> {
+        if access() != Access::Authorized {
+            return Vec::new();
+        }
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            objc::rc::autoreleasepool(|| {
+                let store = shared_store();
+                if store.is_null() {
+                    return Vec::new();
+                }
+                // EKEntityTypeEvent = 0
+                let cals: *mut Object = msg_send![store, calendarsForEntityType: 0usize];
+                if cals.is_null() {
+                    return Vec::new();
+                }
+                let count: usize = msg_send![cals, count];
+                let mut out = Vec::with_capacity(count);
+                for i in 0..count {
+                    let cal: *mut Object = msg_send![cals, objectAtIndex: i];
+                    if cal.is_null() {
+                        continue;
+                    }
+                    let Some(id) = rust_string(msg_send![cal, calendarIdentifier]) else {
+                        continue;
+                    };
+                    let title = rust_string(msg_send![cal, title]).unwrap_or_default();
+                    let color = calendar_hex_color(cal);
+                    out.push(CalendarSource { id, title, color });
+                }
+                out.sort_by_key(|c| c.title.to_lowercase());
+                out
+            })
+        }
+    }
+
+    /// Creates a new event in the user's default calendar via EventKit.
+    pub fn create_event(
+        title: &str,
+        start_ts: i64,
+        end_ts: i64,
+        location: Option<&str>,
+        notes: Option<&str>,
+    ) -> Result<(), String> {
+        if access() != Access::Authorized {
+            return Err("Нет доступа к Календарю macOS".to_string());
+        }
+        let title = title.trim();
+        if title.is_empty() {
+            return Err("Введите название встречи".to_string());
+        }
+        let end_ts = end_ts.max(start_ts + 900);
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            objc::rc::autoreleasepool(|| {
+                let store = shared_store();
+                if store.is_null() {
+                    return Err("Не удалось открыть EKEventStore".to_string());
+                }
+                let cal: *mut Object = msg_send![store, defaultCalendarForNewEvents];
+                if cal.is_null() {
+                    return Err("Не найден календарь по умолчанию".to_string());
+                }
+                let ev: *mut Object = msg_send![class!(EKEvent), eventWithEventStore: store];
+                if ev.is_null() {
+                    return Err("Не удалось создать событие".to_string());
+                }
+                let _: () = msg_send![ev, setCalendar: cal];
+                let _: () = msg_send![ev, setTitle: ns_string(title)];
+                let start: *mut Object =
+                    msg_send![class!(NSDate), dateWithTimeIntervalSince1970: start_ts as f64];
+                let end: *mut Object =
+                    msg_send![class!(NSDate), dateWithTimeIntervalSince1970: end_ts as f64];
+                let _: () = msg_send![ev, setStartDate: start];
+                let _: () = msg_send![ev, setEndDate: end];
+                if let Some(loc) = location.map(str::trim).filter(|s| !s.is_empty()) {
+                    let _: () = msg_send![ev, setLocation: ns_string(loc)];
+                }
+                if let Some(n) = notes.map(str::trim).filter(|s| !s.is_empty()) {
+                    let _: () = msg_send![ev, setNotes: ns_string(n)];
+                }
+                let mut err: *mut Object = std::ptr::null_mut();
+                // EKSpanThisEvent = 0
+                let ok: BOOL = msg_send![store, saveEvent: ev span: 0isize commit: YES error: &mut err];
+                if ok == YES {
+                    CHANGE_GEN.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                } else {
+                    let msg = if err.is_null() {
+                        "неизвестная ошибка EventKit".to_string()
+                    } else {
+                        rust_string(msg_send![err, localizedDescription])
+                            .unwrap_or_else(|| "ошибка EventKit".to_string())
+                    };
+                    Err(msg)
+                }
+            })
+        }
     }
 
     unsafe fn calendar_hex_color(cal: *mut Object) -> Option<String> {
@@ -243,9 +386,10 @@ mod macos {
         if access() != Access::Authorized {
             return Vec::new();
         }
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             objc::rc::autoreleasepool(|| {
-                let store: *mut Object = msg_send![class!(EKEventStore), new];
+                let store = shared_store();
                 if store.is_null() {
                     return Vec::new();
                 }
@@ -312,8 +456,16 @@ mod macos {
                                 .unwrap_or_else(|| title.clone());
                             let start_sec = start_ts.round() as i64;
                             let end_sec = end_ts.round() as i64;
+                            let cal_obj: *mut Object = msg_send![ev, calendar];
+                            let calendar_id = if cal_obj.is_null() {
+                                String::new()
+                            } else {
+                                rust_string(msg_send![cal_obj, calendarIdentifier])
+                                    .unwrap_or_default()
+                            };
                             result.push(CalendarEvent {
                                 id: format!("{raw_id}:{start_sec}"),
+                                calendar_id,
                                 title,
                                 start_ts: start_sec,
                                 end_ts: end_sec,
@@ -322,7 +474,6 @@ mod macos {
                         }
                     }
                 }
-                let _: () = msg_send![store, release];
                 result.sort_by_key(|e| e.start_ts);
                 result
             })
@@ -335,9 +486,10 @@ mod macos {
         if access() != Access::Authorized || end_ts <= start_ts {
             return Vec::new();
         }
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             objc::rc::autoreleasepool(|| {
-                let store: *mut Object = msg_send![class!(EKEventStore), new];
+                let store = shared_store();
                 if store.is_null() {
                     return Vec::new();
                 }
@@ -410,10 +562,14 @@ mod macos {
                                     }
                                 });
                             let cal_obj: *mut Object = msg_send![ev, calendar];
-                            let calendar = if cal_obj.is_null() {
-                                String::new()
+                            let (calendar_id, calendar) = if cal_obj.is_null() {
+                                (String::new(), String::new())
                             } else {
-                                rust_string(msg_send![cal_obj, title]).unwrap_or_default()
+                                (
+                                    rust_string(msg_send![cal_obj, calendarIdentifier])
+                                        .unwrap_or_default(),
+                                    rust_string(msg_send![cal_obj, title]).unwrap_or_default(),
+                                )
                             };
                             let color = calendar_hex_color(cal_obj);
                             let title = rust_string(msg_send![ev, title])
@@ -425,6 +581,7 @@ mod macos {
                             let end_sec = ev_end.round() as i64;
                             result.push(CalendarItem {
                                 id: format!("{raw_id}:{start_sec}"),
+                                calendar_id,
                                 title,
                                 start_ts: start_sec,
                                 end_ts: end_sec,
@@ -438,7 +595,6 @@ mod macos {
                         }
                     }
                 }
-                let _: () = msg_send![store, release];
                 result.sort_by_key(|e| (e.start_ts, !e.all_day));
                 result
             })
@@ -448,8 +604,8 @@ mod macos {
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    access, available, change_generation, events_in_range, request_access,
-    start_observing_changes, upcoming_meetings,
+    access, available, change_generation, create_event, events_in_range, list_calendars,
+    request_access, start_observing_changes, upcoming_meetings,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -475,6 +631,22 @@ pub fn upcoming_meetings(_window_secs: f64) -> Vec<CalendarEvent> {
 #[cfg(not(target_os = "macos"))]
 pub fn events_in_range(_start_ts: i64, _end_ts: i64) -> Vec<CalendarItem> {
     Vec::new()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn list_calendars() -> Vec<CalendarSource> {
+    Vec::new()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn create_event(
+    _title: &str,
+    _start_ts: i64,
+    _end_ts: i64,
+    _location: Option<&str>,
+    _notes: Option<&str>,
+) -> Result<(), String> {
+    Err("Недоступно на этой ОС".to_string())
 }
 
 #[cfg(not(target_os = "macos"))]

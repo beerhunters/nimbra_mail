@@ -6,12 +6,15 @@ use std::collections::BTreeMap;
 
 use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, AppContext as _, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder as _,
 };
 
 use crate::calendar_macos::{self, Access, CalendarItem};
+use crate::input::TextInput;
 use crate::theme::{SANS, Theme};
+use crate::ui::dp;
 
 /// Width of the right-side calendar drawer (in design points).
 pub const PANEL_WIDTH: f32 = 340.;
@@ -27,6 +30,11 @@ pub struct CalendarWindow {
     last_gen: u64,
     expanded: Option<String>,
     copied_id: Option<String>,
+    creating: bool,
+    new_title: Entity<TextInput>,
+    new_time: Entity<TextInput>,
+    new_location: Entity<TextInput>,
+    create_error: Option<SharedString>,
     on_close: Option<Box<dyn Fn(&mut Window, &mut gpui::App) + 'static>>,
 }
 
@@ -39,6 +47,14 @@ impl CalendarWindow {
         let month = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
         let access = calendar_macos::access();
         calendar_macos::start_observing_changes();
+        let t = Theme::of(false);
+        let new_title = cx.new(|cx| TextInput::new(cx, "Название встречи", t.faint, t.violet));
+        let new_time = cx.new(|cx| {
+            let mut inp = TextInput::new(cx, "Время (например, 15:00)", t.faint, t.violet);
+            inp.set("15:00".to_string(), 5, cx);
+            inp
+        });
+        let new_location = cx.new(|cx| TextInput::new(cx, "Ссылка или место", t.faint, t.violet));
         let mut this = Self {
             selected: today,
             month,
@@ -48,6 +64,11 @@ impl CalendarWindow {
             last_gen: calendar_macos::change_generation(),
             expanded: None,
             copied_id: None,
+            creating: false,
+            new_title,
+            new_time,
+            new_location,
+            create_error: None,
             on_close: Some(Box::new(on_close)),
         };
         this.reload(cx);
@@ -99,10 +120,66 @@ impl CalendarWindow {
                 .background_executor()
                 .spawn(async move { calendar_macos::events_in_range(start_ts, end_ts) })
                 .await;
+            let hidden = crate::calendar_prefs::load().hidden_calendars;
+            let items: Vec<CalendarItem> = items
+                .into_iter()
+                .filter(|ev| !hidden.contains(&ev.calendar_id))
+                .collect();
             let _ = this.update(cx, |this, cx| {
                 this.events = items;
                 this.loading = false;
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_new_event(&mut self, cx: &mut Context<Self>) {
+        let title = self.new_title.read(cx).text().trim().to_string();
+        if title.is_empty() {
+            self.create_error = Some("Введите название встречи".into());
+            cx.notify();
+            return;
+        }
+        let time_raw = self.new_time.read(cx).text().trim().to_string();
+        let (hour, min) = time_raw
+            .split_once(':')
+            .and_then(|(h, m)| Some((h.trim().parse::<u32>().ok()?, m.trim().parse::<u32>().ok()?)))
+            .filter(|(h, m)| *h < 24 && *m < 60)
+            .unwrap_or((15, 0));
+        let Some(naive) = self.selected.and_hms_opt(hour, min, 0) else {
+            return;
+        };
+        let start_ts = Local
+            .from_local_datetime(&naive)
+            .earliest()
+            .or_else(|| Local.from_local_datetime(&naive).latest())
+            .map(|dt| dt.timestamp())
+            .unwrap_or(0);
+        let end_ts = start_ts + 3600;
+        let loc = self.new_location.read(cx).text().trim().to_string();
+        let location = (!loc.is_empty()).then_some(loc);
+        self.create_error = None;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    calendar_macos::create_event(&title, start_ts, end_ts, location.as_deref(), None)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(()) => {
+                    this.creating = false;
+                    this.new_title
+                        .update(cx, |inp, cx| inp.set(String::new(), 0, cx));
+                    this.new_location
+                        .update(cx, |inp, cx| inp.set(String::new(), 0, cx));
+                    this.reload(cx);
+                }
+                Err(err) => {
+                    this.create_error = Some(err.into());
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -203,24 +280,24 @@ impl CalendarWindow {
             let label: SharedString = format!("Подключиться · {}", link.provider.label()).into();
             let hover = t.hover;
             div()
-                .mt(px(6.))
+                .mt(dp(6.))
                 .w_full()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(dp(6.))
                 .child(
                     div()
                         .id(("cal-join", idx))
                         .flex_1()
-                        .h(px(28.))
-                        .rounded(px(7.))
+                        .h(dp(28.))
+                        .rounded(dp(7.))
                         .bg(t.violet)
                         .hover(|s| s.opacity(0.9))
                         .cursor_pointer()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(12.))
+                        .text_size(dp(12.))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(gpui::white())
                         .child(label)
@@ -231,9 +308,9 @@ impl CalendarWindow {
                 .child(
                     div()
                         .id(("cal-copy", idx))
-                        .px(px(9.))
-                        .h(px(28.))
-                        .rounded(px(7.))
+                        .px(dp(9.))
+                        .h(dp(28.))
+                        .rounded(dp(7.))
                         .bg(t.surface)
                         .border_1()
                         .border_color(t.border)
@@ -242,7 +319,7 @@ impl CalendarWindow {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(11.5))
+                        .text_size(dp(11.5))
                         .text_color(if is_copied { t.mint } else { t.text2 })
                         .child(if is_copied { "✓" } else { "Копир." })
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -277,11 +354,11 @@ impl CalendarWindow {
         let details = (is_expanded && ev.notes.is_some()).then(|| {
             let notes: SharedString = ev.notes.clone().unwrap_or_default().into();
             div()
-                .mt(px(4.))
-                .pt(px(5.))
+                .mt(dp(4.))
+                .pt(dp(5.))
                 .border_t_1()
                 .border_color(t.border)
-                .text_size(px(11.5))
+                .text_size(dp(11.5))
                 .text_color(t.text2)
                 .child(notes)
         });
@@ -289,12 +366,12 @@ impl CalendarWindow {
         div()
             .id(("cal-card", idx))
             .w_full()
-            .rounded(px(10.))
+            .rounded(dp(10.))
             .bg(t.raised)
             .border_1()
             .border_color(if active { accent } else { t.border })
-            .px(px(11.))
-            .py(px(9.))
+            .px(dp(11.))
+            .py(dp(9.))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.expanded.as_deref() == Some(ev_id.as_str()) {
@@ -307,25 +384,25 @@ impl CalendarWindow {
             .flex()
             .flex_row()
             .items_stretch()
-            .gap(px(10.))
-            .child(div().w(px(3.)).flex_none().rounded(px(2.)).bg(accent))
+            .gap(dp(10.))
+            .child(div().w(dp(3.)).flex_none().rounded(dp(2.)).bg(accent))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(dp(2.))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(dp(11.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(if active { accent } else { t.text3 })
                             .child(time_text),
                     )
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(dp(13.))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(t.text)
                             .overflow_hidden()
@@ -335,7 +412,7 @@ impl CalendarWindow {
                     )
                     .children(subtitle.map(|sub| {
                         div()
-                            .text_size(px(11.5))
+                            .text_size(dp(11.5))
                             .text_color(t.text3)
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -386,9 +463,9 @@ impl CalendarWindow {
                 let weekend = i >= 5;
                 div()
                     .flex_1()
-                    .py(px(3.))
+                    .py(dp(3.))
                     .text_center()
-                    .text_size(px(10.5))
+                    .text_size(dp(10.5))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(if weekend { t.rose.opacity(0.8) } else { t.text3 })
                     .child(w)
@@ -400,7 +477,7 @@ impl CalendarWindow {
             for col in 0..7 {
                 let cell_i = row_idx * 7 + col;
                 if cell_i < leading || cell_i >= leading + days_in_month {
-                    cells.push(div().flex_1().h(px(36.)).into_any_element());
+                    cells.push(div().flex_1().h(dp(36.)).into_any_element());
                     continue;
                 }
                 let day = first + Duration::days((cell_i - leading) as i64);
@@ -414,9 +491,9 @@ impl CalendarWindow {
                     div()
                         .id(("cal-day", cell_i))
                         .flex_1()
-                        .h(px(36.))
-                        .m(px(1.5))
-                        .rounded(px(7.))
+                        .h(dp(36.))
+                        .m(dp(1.5))
+                        .rounded(dp(7.))
                         .bg(if is_selected {
                             t.violet
                         } else if is_today {
@@ -436,14 +513,14 @@ impl CalendarWindow {
                         .flex_col()
                         .items_center()
                         .justify_center()
-                        .gap(px(2.))
+                        .gap(dp(2.))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected = day;
                             cx.notify();
                         }))
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(dp(12.))
                                 .font_weight(if is_today || is_selected {
                                     gpui::FontWeight::SEMIBOLD
                                 } else {
@@ -462,13 +539,13 @@ impl CalendarWindow {
                         )
                         .child(
                             div()
-                                .h(px(4.))
+                                .h(dp(4.))
                                 .flex()
                                 .items_center()
-                                .gap(px(2.))
+                                .gap(dp(2.))
                                 .children(dots.into_iter().map(move |dot_c| {
                                     let bg = if is_selected { gpui::white() } else { dot_c };
-                                    div().w(px(3.5)).h(px(3.5)).rounded_full().bg(bg)
+                                    div().w(dp(3.5)).h(dp(3.5)).rounded_full().bg(bg)
                                 })),
                         )
                         .into_any_element(),
@@ -480,9 +557,9 @@ impl CalendarWindow {
         let day_items = self.events_on(self.selected);
         let day_list: AnyElement = if day_items.is_empty() {
             div()
-                .py(px(18.))
+                .py(dp(18.))
                 .text_center()
-                .text_size(px(12.5))
+                .text_size(dp(12.5))
                 .text_color(t.text3)
                 .child("На этот день событий нет")
                 .into_any_element()
@@ -494,19 +571,19 @@ impl CalendarWindow {
                 let label: SharedString = format!("Сейчас · {}", fmt_hhmm(now_ts)).into();
                 div()
                     .w_full()
-                    .py(px(2.))
+                    .py(dp(2.))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .child(div().size(px(6.)).rounded_full().bg(t.rose))
+                    .gap(dp(6.))
+                    .child(div().size(dp(6.)).rounded_full().bg(t.rose))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(dp(10.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t.rose)
                             .child(label),
                     )
-                    .child(div().flex_1().h(px(1.)).bg(t.rose.opacity(0.45)))
+                    .child(div().flex_1().h(dp(1.)).bg(t.rose.opacity(0.45)))
                     .into_any_element()
             };
             for (i, ev) in day_items.into_iter().enumerate() {
@@ -522,7 +599,7 @@ impl CalendarWindow {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(8.))
+                .gap(dp(8.))
                 .children(cards)
                 .into_any_element()
         };
@@ -535,9 +612,9 @@ impl CalendarWindow {
             .child(
                 div()
                     .flex_none()
-                    .px(px(10.))
-                    .pt(px(8.))
-                    .pb(px(8.))
+                    .px(dp(10.))
+                    .pt(dp(8.))
+                    .pb(dp(8.))
                     .border_b_1()
                     .border_color(t.border)
                     .flex()
@@ -550,18 +627,109 @@ impl CalendarWindow {
                     .id("cal-month-day-scroll")
                     .flex_1()
                     .overflow_y_scroll()
-                    .px(px(14.))
-                    .py(px(12.))
+                    .px(dp(14.))
+                    .py(dp(12.))
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(dp(8.))
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(t.text2)
-                            .child(day_heading(self.selected, today)),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(dp(12.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text2)
+                                    .child(day_heading(self.selected, today)),
+                            )
+                            .child(
+                                div()
+                                    .id("cal-new-event-toggle")
+                                    .px(dp(8.))
+                                    .h(dp(22.))
+                                    .rounded(dp(6.))
+                                    .bg(if self.creating {
+                                        t.violet.opacity(0.16)
+                                    } else {
+                                        t.raised
+                                    })
+                                    .border_1()
+                                    .border_color(if self.creating { t.violet } else { t.border })
+                                    .hover(move |s| s.bg(t.hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(dp(11.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if self.creating { t.violet } else { t.text2 })
+                                    .child(if self.creating {
+                                        "Отмена"
+                                    } else {
+                                        "+ Встреча"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.creating = !this.creating;
+                                        this.create_error = None;
+                                        cx.notify();
+                                    })),
+                            ),
                     )
+                    .when(self.creating, |d| {
+                        let input_row = |inp: Entity<TextInput>, t: &Theme| {
+                            div()
+                                .w_full()
+                                .h(dp(28.))
+                                .px(dp(8.))
+                                .rounded(dp(6.))
+                                .bg(t.surface)
+                                .border_1()
+                                .border_color(t.border)
+                                .flex()
+                                .items_center()
+                                .text_size(dp(12.))
+                                .child(inp)
+                        };
+                        d.child(
+                            div()
+                                .w_full()
+                                .rounded(dp(10.))
+                                .bg(t.raised)
+                                .border_1()
+                                .border_color(t.violet.opacity(0.45))
+                                .p(dp(10.))
+                                .flex()
+                                .flex_col()
+                                .gap(dp(6.))
+                                .child(input_row(self.new_title.clone(), t))
+                                .child(input_row(self.new_time.clone(), t))
+                                .child(input_row(self.new_location.clone(), t))
+                                .children(self.create_error.clone().map(|err| {
+                                    div().text_size(dp(11.)).text_color(t.rose).child(err)
+                                }))
+                                .child(
+                                    div()
+                                        .id("cal-new-event-save")
+                                        .w_full()
+                                        .h(dp(28.))
+                                        .rounded(dp(7.))
+                                        .bg(t.violet)
+                                        .hover(|s| s.opacity(0.9))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(dp(12.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(gpui::white())
+                                        .child("Сохранить в Календарь")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.save_new_event(cx)),
+                                        ),
+                                ),
+                        )
+                    })
                     .child(day_list),
             )
             .into_any_element()
@@ -586,11 +754,11 @@ impl Render for CalendarWindow {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(12.))
-                .px(px(20.))
+                .gap(dp(12.))
+                .px(dp(20.))
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(dp(13.))
                         .text_color(t.text2)
                         .text_center()
                         .child("Разрешите Nimbra чтение Календаря macOS"),
@@ -598,15 +766,15 @@ impl Render for CalendarWindow {
                 .child(
                     div()
                         .id("cal-grant-btn")
-                        .px(px(14.))
-                        .h(px(32.))
-                        .rounded(px(8.))
+                        .px(dp(14.))
+                        .h(dp(32.))
+                        .rounded(dp(8.))
                         .bg(t.violet)
                         .hover(|s| s.opacity(0.9))
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .text_size(px(12.5))
+                        .text_size(dp(12.5))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(gpui::white())
                         .child("Разрешить доступ")
@@ -619,18 +787,18 @@ impl Render for CalendarWindow {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(8.))
-                .px(px(20.))
+                .gap(dp(8.))
+                .px(dp(20.))
                 .child(
                     div()
-                        .text_size(px(13.5))
+                        .text_size(dp(13.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(t.text)
                         .child("Нет доступа к Календарю"),
                 )
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(dp(12.))
                         .text_color(t.text3)
                         .text_center()
                         .child("Системные настройки › Конфиденциальность и безопасность › Календари › Nimbra"),
@@ -644,7 +812,7 @@ impl Render for CalendarWindow {
         let refresh_label: SharedString = if self.loading { "…" } else { "↻" }.into();
 
         div()
-            .w(px(PANEL_WIDTH))
+            .w(dp(PANEL_WIDTH))
             .h_full()
             .flex_none()
             .bg(t.surface)
@@ -657,14 +825,14 @@ impl Render for CalendarWindow {
             .child(
                 div()
                     .flex_none()
-                    .pt(px(12.))
-                    .pb(px(10.))
-                    .px(px(14.))
+                    .pt(dp(12.))
+                    .pb(dp(10.))
+                    .px(dp(14.))
                     .border_b_1()
                     .border_color(t.border)
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(dp(8.))
                     .child(
                         div()
                             .flex()
@@ -672,7 +840,7 @@ impl Render for CalendarWindow {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(14.))
+                                    .text_size(dp(14.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text)
                                     .child(month_title),
@@ -681,19 +849,19 @@ impl Render for CalendarWindow {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.))
+                                    .gap(dp(4.))
                                     .child(
                                         div()
                                             .id("cal-refresh")
-                                            .w(px(26.))
-                                            .h(px(26.))
-                                            .rounded(px(6.))
+                                            .w(dp(26.))
+                                            .h(dp(26.))
+                                            .rounded(dp(6.))
                                             .hover(move |s| s.bg(hover))
                                             .cursor_pointer()
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(px(14.))
+                                            .text_size(dp(14.))
                                             .text_color(t.text2)
                                             .child(refresh_label)
                                             .on_click(
@@ -703,15 +871,15 @@ impl Render for CalendarWindow {
                                     .child(
                                         div()
                                             .id("cal-close")
-                                            .w(px(26.))
-                                            .h(px(26.))
-                                            .rounded(px(6.))
+                                            .w(dp(26.))
+                                            .h(dp(26.))
+                                            .rounded(dp(6.))
                                             .hover(move |s| s.bg(hover))
                                             .cursor_pointer()
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(px(14.))
+                                            .text_size(dp(14.))
                                             .text_color(t.text2)
                                             .child("×")
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -727,13 +895,13 @@ impl Render for CalendarWindow {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(4.))
+                            .gap(dp(4.))
                             .child(
                                 div()
                                     .id("cal-prev")
-                                    .w(px(28.))
-                                    .h(px(24.))
-                                    .rounded(px(6.))
+                                    .w(dp(28.))
+                                    .h(dp(24.))
+                                    .rounded(dp(6.))
                                     .bg(t.raised)
                                     .border_1()
                                     .border_color(t.border)
@@ -742,7 +910,7 @@ impl Render for CalendarWindow {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(13.))
+                                    .text_size(dp(13.))
                                     .text_color(t.text2)
                                     .child("‹")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -753,8 +921,8 @@ impl Render for CalendarWindow {
                                 div()
                                     .id("cal-now")
                                     .flex_1()
-                                    .h(px(24.))
-                                    .rounded(px(6.))
+                                    .h(dp(24.))
+                                    .rounded(dp(6.))
                                     .bg(t.raised)
                                     .border_1()
                                     .border_color(t.border)
@@ -763,7 +931,7 @@ impl Render for CalendarWindow {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(11.5))
+                                    .text_size(dp(11.5))
                                     .text_color(t.text2)
                                     .child("Сегодня")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -773,9 +941,9 @@ impl Render for CalendarWindow {
                             .child(
                                 div()
                                     .id("cal-next")
-                                    .w(px(28.))
-                                    .h(px(24.))
-                                    .rounded(px(6.))
+                                    .w(dp(28.))
+                                    .h(dp(24.))
+                                    .rounded(dp(6.))
                                     .bg(t.raised)
                                     .border_1()
                                     .border_color(t.border)
@@ -784,7 +952,7 @@ impl Render for CalendarWindow {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(13.))
+                                    .text_size(dp(13.))
                                     .text_color(t.text2)
                                     .child("›")
                                     .on_click(cx.listener(|this, _, _, cx| {

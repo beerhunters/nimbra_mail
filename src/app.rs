@@ -2453,6 +2453,9 @@ impl Nimbra {
         })
         .detach();
         this.watch_for_updates(cx);
+        if crate::calendar_prefs::load().drawer_open {
+            this.open_calendar(cx);
+        }
         this.greet_new_version(cx);
         // Already signed in on a previous run: go straight to the inbox. The keychain is
         // read off the main thread because macOS may show a permission prompt for it, and
@@ -3171,6 +3174,39 @@ impl Nimbra {
         self.open_settings_with(tab, account, false, cx);
     }
 
+    /// Creates a 1-hour macOS Calendar event starting at the next rounded hour from a message.
+    pub(super) fn create_event_from_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(mail) = self.mails.get(row) else {
+            return;
+        };
+        let title = if mail.subject.trim().is_empty() {
+            "Встреча".to_string()
+        } else {
+            mail.subject.to_string()
+        };
+        let notes = format!("От: {} <{}>", mail.sender, mail.sender_address);
+        let now = chrono::Local::now().timestamp();
+        let start_ts = ((now / 3600) + 1) * 3600;
+        let end_ts = start_ts + 3600;
+        self.menu = None;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::calendar_macos::create_event(&title, start_ts, end_ts, None, Some(&notes))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice = Some(match res {
+                    Ok(()) => "Встреча создана в Календаре macOS".into(),
+                    Err(err) => format!("Не удалось создать встречу: {err}").into(),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Opens Settings › Rules pre-filled with the sender and subject of `row`.
     pub(super) fn open_rule_for_row(&mut self, row: usize, cx: &mut Context<Self>) {
         let Some(mail) = self.mails.get(row) else {
@@ -3293,10 +3329,13 @@ impl Nimbra {
         });
     }
 
-    /// Toggles the right-side Calendar drawer inside the main window.
+    /// Toggles the right-side Calendar drawer inside the main window (remembered across restarts).
     pub(crate) fn open_calendar(&mut self, cx: &mut Context<Self>) {
         if self.calendar_open {
             self.calendar_open = false;
+            let mut prefs = crate::calendar_prefs::load();
+            prefs.drawer_open = false;
+            crate::calendar_prefs::save(&prefs);
             cx.notify();
             return;
         }
@@ -3309,6 +3348,9 @@ impl Nimbra {
                     move |_, cx| {
                         let _ = owner.update(cx, |this, cx| {
                             this.calendar_open = false;
+                            let mut prefs = crate::calendar_prefs::load();
+                            prefs.drawer_open = false;
+                            crate::calendar_prefs::save(&prefs);
                             cx.notify();
                         });
                     },
@@ -3318,6 +3360,9 @@ impl Nimbra {
             self.calendar_panel = Some(panel);
         }
         self.calendar_open = true;
+        let mut prefs = crate::calendar_prefs::load();
+        prefs.drawer_open = true;
+        crate::calendar_prefs::save(&prefs);
         cx.notify();
     }
 

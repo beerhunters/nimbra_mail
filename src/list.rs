@@ -1950,6 +1950,38 @@ impl Nimbra {
     /// An empty mailbox other than an inbox (which gets the Inbox Zero screen, see `shows_zero`).
     pub(super) fn empty_mailbox(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let search = self.mailbox.base() == View::Search;
+        // Attachments-only filter active with zero matching threads: offer one-click reset.
+        if self.attachments_only {
+            return div()
+                .flex_1()
+                .min_w(dp(0.))
+                .h_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(dp(12.))
+                .px(dp(EMPTY_SIDE))
+                .text_center()
+                .child(icon("clip", 24., t.text3))
+                .child(
+                    div()
+                        .text_size(dp(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text2)
+                        .child(t!("extras-attachments-empty")),
+                )
+                .child(
+                    button(t, ButtonKind::Secondary, &t!("extras-attachments-reset"), None)
+                        .id("reset-attachments-filter")
+                        .press_soft()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.attachments_only = false;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
+        }
         // Not empty at all: filtered, or the rest could not be had.
         let filtered = self.unread_only && !self.all_cleared();
         if filtered {

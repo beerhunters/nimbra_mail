@@ -4543,6 +4543,7 @@ impl Nimbra {
         };
         let account = m.account.clone();
         let invitation = att.clone();
+        let invite_msg_id = att.message_id.clone();
         let phone_key = format!("event-phone-{i}");
         let copied = self.copied.as_ref().is_some_and(|(k, _)| *k == phone_key);
         card(t)
@@ -4713,6 +4714,7 @@ impl Nimbra {
                                             let org = organizer.clone();
                                             let subj = fallback_subject.clone();
                                             let acc = account_for_rsvp.clone();
+                                            let msg_id = invite_msg_id.clone();
                                             div()
                                                 .id((SharedString::from(format!("event-rsvp-{tag}-{i}")), i))
                                                 .h(dp(28.))
@@ -4745,6 +4747,7 @@ impl Nimbra {
                                                         org.clone(),
                                                         subj.clone(),
                                                         acc.clone(),
+                                                        msg_id.clone(),
                                                         rsvp,
                                                         cx,
                                                     );
@@ -4763,14 +4766,10 @@ impl Nimbra {
         organizer: String,
         fallback_subject: String,
         account: Option<String>,
+        message_id: String,
         rsvp: crate::invite::Rsvp,
         cx: &mut Context<Self>,
     ) {
-        if !organizer.contains('@') {
-            self.notice = Some("Не указан адрес организатора встречи".into());
-            cx.notify();
-            return;
-        }
         let Some(client) = self.client_for(account.as_deref()) else {
             self.notice = Some("Аккаунт не подключён".into());
             cx.notify();
@@ -4791,30 +4790,46 @@ impl Nimbra {
             rsvp.subject_prefix()
         );
         let ics = crate::invite::build_rsvp_ics(&event, &attendee, rsvp);
-        let outgoing = mail::Outgoing {
-            to: organizer,
-            cc: String::new(),
-            bcc: String::new(),
-            subject,
-            body,
-            html: None,
-            files: vec![mail::OutgoingFile {
-                name: "invite.ics".to_string(),
-                mime: "text/calendar; charset=utf-8; method=REPLY".to_string(),
-                bytes: ics.into_bytes(),
-            }],
-            kept: Vec::new(),
-            reply: None,
-            from: None,
-            reply_to: None,
-        };
+        let partstat = rsvp.partstat();
         let uid = event.uid.clone();
         self.rsvp_sent.insert(uid.clone(), rsvp);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { client.send_message(&outgoing) })
+                .spawn(async move {
+                    // Prefer native provider RSVP (Exchange AcceptItem/TentativelyAcceptItem/DeclineItem).
+                    if !message_id.is_empty() {
+                        match client.rsvp_invite(&message_id, partstat) {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => {}
+                            Err(err) => {
+                                eprintln!("nimbra: native RSVP failed, falling back to iTIP: {err}");
+                            }
+                        }
+                    }
+                    if !organizer.contains('@') {
+                        anyhow::bail!("Не указан адрес организатора встречи");
+                    }
+                    let outgoing = mail::Outgoing {
+                        to: organizer,
+                        cc: String::new(),
+                        bcc: String::new(),
+                        subject,
+                        body,
+                        html: None,
+                        files: vec![mail::OutgoingFile {
+                            name: "invite.ics".to_string(),
+                            mime: "text/calendar; charset=utf-8; method=REPLY".to_string(),
+                            bytes: ics.into_bytes(),
+                        }],
+                        kept: Vec::new(),
+                        reply: None,
+                        from: None,
+                        reply_to: None,
+                    };
+                    client.send_message(&outgoing)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| match res {
                 Ok(_) => {
